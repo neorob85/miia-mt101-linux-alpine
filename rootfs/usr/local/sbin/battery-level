@@ -1,0 +1,20 @@
+#!/bin/sh
+# The battery percentage is estimated from the voltage, which is not enough right after a restart:
+# the last value is saved here and given back to the kernel at boot (the kernel checks that it agrees
+# with the voltage). One small write only when the value changes, at most every minute.
+F=/var/lib/battery/capacity
+C=/sys/class/power_supply/battery/capacity
+mkdir -p "${F%/*}"
+last=$(cat "$F" 2>/dev/null)
+case $last in
+	''|*[!0-9]*) last= ;;
+	*) echo "$last" > "$C" && echo "restored $last%" ;;
+esac
+sleep 75	# until the value has settled
+while :; do
+	now=$(cat "$C" 2>/dev/null)
+	if [ -n "$now" ] && [ "$now" != "$last" ]; then
+		echo "$now" > "$F.new" && mv -f "$F.new" "$F" && last=$now
+	fi
+	sleep 60
+done

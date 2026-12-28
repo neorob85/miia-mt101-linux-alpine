@@ -1,0 +1,2 @@
+# system log in RAM (read it with logread): fewer writes to the NAND
+SYSLOGD_OPTS="-C512"

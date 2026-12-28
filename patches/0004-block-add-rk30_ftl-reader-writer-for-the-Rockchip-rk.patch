@@ -1,0 +1,4378 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: neorob85 <15906470+neorob85@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 23:31:52 +0100
+Subject: [PATCH 04/11] block: add rk30_ftl, reader/writer for the Rockchip
+ rk30 NAND FTL
+
+The NAND of the RK3066 tablets is formatted by a proprietary FTL
+(rk30xxnand_ko 4.38), also used by the boot loader. This driver was written
+by studying the original module with a decompiler. It reads and writes the
+same format, so that loader, recovery and Linux can share the NAND.
+
+Without a clean close the tables are rebuilt from the tags. Transfers that
+stall are repeated, also while writing.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/block/Kconfig    |   17 +
+ drivers/block/Makefile   |    1 +
+ drivers/block/rk30_ftl.c | 4313 ++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 4331 insertions(+)
+ create mode 100644 drivers/block/rk30_ftl.c
+
+diff --git a/drivers/block/Kconfig b/drivers/block/Kconfig
+index 858320b6e..a464399f8 100644
+--- a/drivers/block/Kconfig
++++ b/drivers/block/Kconfig
+@@ -372,4 +372,21 @@ config BLK_DEV_ZONED_LOOP
+ 
+ 	  If unsure, say N.
+ 
++config RK30_FTL
++	tristate "Rockchip rk30xxnand FTL 4.38"
++	depends on ARCH_ROCKCHIP || COMPILE_TEST
++	depends on OF && BLOCK && HAS_IOMEM && COMMON_CLK
++	help
++	  Access to the NAND of RK3066 boards formatted by the proprietary
++	  Rockchip FTL (rk30xxnand_ko 4.38, Android 4.1 era).
++	  Drives the NFC controller directly: do not use together with
++	  MTD_NAND_ROCKCHIP. Exposes /dev/rkftl and one disk per partition.
++
++	  Read-only by default. With the module parameter write=1 the
++	  partitions after "backup" become writable, in the same on-flash
++	  format as the original driver. After a power cut the tables are
++	  rebuilt from the tags. There is no active wear leveling and no
++	  bad block relocation: on the first program or erase error writing
++	  stops, and the tables are rebuilt at the next start.
++
+ endif # BLK_DEV
+diff --git a/drivers/block/Makefile b/drivers/block/Makefile
+index 2d8096eb8..036295535 100644
+--- a/drivers/block/Makefile
++++ b/drivers/block/Makefile
+@@ -39,5 +39,6 @@ obj-$(CONFIG_BLK_DEV_RUST_NULL) += rnull/
+ 
+ obj-$(CONFIG_BLK_DEV_UBLK)			+= ublk_drv.o
+ obj-$(CONFIG_BLK_DEV_ZONED_LOOP) += zloop.o
++obj-$(CONFIG_RK30_FTL)		+= rk30_ftl.o
+ 
+ swim_mod-y	:= swim.o swim_asm.o
+diff --git a/drivers/block/rk30_ftl.c b/drivers/block/rk30_ftl.c
+new file mode 100644
+index 000000000..8ffcde8a2
+--- /dev/null
++++ b/drivers/block/rk30_ftl.c
+@@ -0,0 +1,4313 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * rk30_ftl: Rockchip's proprietary FTL (rk30xxnand_ko, FTL 4.38 of 2012-11-10) on the NFC NAND
++ * controller of the RK3066 (compatible "rockchip,rk2928-nfc").
++ *
++ * Written by studying the original module (rk30xxnand_ko.ko.3.0.8+, from the Android ramdisk of the
++ * Miia MT-101) with the Ghidra decompiler. The comments give the names of the original functions
++ * ("orig: FlashReadPage"), so that the two can be compared.
++ *
++ * READ-ONLY by default: it does not write or erase and WP# stays active. If the FTL was not closed
++ * cleanly, the module rebuilds the tables from the tags ("rebuild").
++ *
++ * With write=1 it writes in the same format as the original (FtlWrite, write cache, exchange
++ * blocks, free queue, tables saved when closing). Writing is enabled only if the tables were loaded
++ * without "force", or rebuilt without losing pages, and pass the checks.
++ * The tables are saved when the module is unloaded, at shutdown and with
++ * "echo 1 > /sys/bus/platform/devices/<nfc>/sync". After a power cut they are rebuilt from the tags
++ * at the next start and closed again right away.
++ * Not implemented: active wear leveling (WLReplace), refresh, handling of blocks that go bad while
++ * writing (at the first error writing stops and the tables are rebuilt at the next start), system
++ * data.
++ *
++ * It provides block devices (read-only if write=0):
++ *   /dev/rkftl          the whole logical NAND (as seen by Android, LBA 0 = file "parameter")
++ *   /dev/rkftl-<name>   one per partition, from the string "parts" (Rockchip mtdparts format,
++ *                       in 512-byte sectors; default = the layout of the MT-101)
++ *
++ * Do not load it together with rockchip-nand-controller: they use the same controller.
++ *
++ * Format on the flash (summary):
++ *  - FTL page = sectors_per_page sectors (32 = 2 physical pages of 8 KiB on two planes),
++ *    FTL block = sectors_per_block sectors (8192 = 4 MiB);
++ *  - every 1 KiB ECC step has 4 "system" bytes: for the FTL one u16 per sector (tag).
++ *    The tag of sector 0 of a page tells what the page contains:
++ *      0xf000 bad block table, 0xf100 page of the write cache,
++ *      0xf200 data block, 0xf400 snapshot of the FTL state, 0xf500 system block,
++ *      0xa55a erase counts (wear leveling);
++ *  - logical->physical map by block (u16), in pages of 512 entries;
++ *  - "exchange blocks": a logical block being rewritten has a new physical block and, for
++ *    each page, its position in the new block or 0xffff = still in the old block;
++ *  - write cache: up to 32 logical pages with a mask of the valid sectors.
++ */
++
++#include <linux/bitops.h>
++#include <linux/blk-mq.h>
++#include <linux/blkdev.h>
++#include <linux/clk.h>
++#include <linux/debugfs.h>
++#include <linux/seq_file.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/unaligned.h>
++#include <linux/vmalloc.h>
++
++#define DRV_NAME "rk30_ftl"
++
++/* Layout of the MT-101 (parameter, CMDLINE mtdparts=rk29xxnand:...), in sectors. */
++static char *parts = "0x00002000@0x00002000(misc),0x00004000@0x00004000(kernel),"
++		     "0x00008000@0x00008000(boot),0x00008000@0x00010000(recovery),"
++		     "0x000C0000@0x00018000(backup),0x00040000@0x000D8000(cache),"
++		     "0x00400000@0x00118000(userdata),0x00002000@0x00518000(kpanic),"
++		     "0x00190000@0x0051A000(system),-@0x006AA000(user)";
++module_param(parts, charp, 0444);
++MODULE_PARM_DESC(parts, "Partitions, mtdparts format in sectors: size@off(name),... ('' = none)");
++
++static bool force;
++module_param(force, bool, 0444);
++static int rebuild = 1;
++module_param(rebuild, int, 0444);
++MODULE_PARM_DESC(rebuild, "Tables rebuilt from the tags: 0 never, 1 if the FTL is open (default), 2 always, compared with the snapshot");
++MODULE_PARM_DESC(force, "Start even if the FTL was not closed cleanly (the data may be old)");
++
++static bool wr_param;
++module_param_named(write, wr_param, bool, 0444);
++static bool dry_run;
++module_param(dry_run, bool, 0444);
++MODULE_PARM_DESC(dry_run, "with write=0: after a rebuild prepare the state for writing and run the checks, without writing (test)");
++MODULE_PARM_DESC(write, "Allow writing (default no: read-only)");
++
++static bool debug;
++module_param(debug, bool, 0644);
++MODULE_PARM_DESC(debug, "Debug messages");
++
++static uint test_stall;
++module_param(test_stall, uint, 0644);
++MODULE_PARM_DESC(test_stall, "Test: pretend an NFC stall every N programmed pages (0 = never)");
++
++/* ------------------------------------------------------------------------------------------ */
++/* Controller registers (orig: offsets used in FlashInit, FlashXferStart, BchSel, ...)        */
++
++#define NFC_FMCTL		0x000	/* bits 0-7 CS, bit 8 WP# inactive, bit 9 ready, bit 12 16-bit bus */
++#define NFC_FMWAIT		0x004
++#define NFC_FLCTL		0x008	/* bit 20 transfer finished */
++#define NFC_BCHCTL		0x00c
++#define NFC_MTRANS_CFG		0x010	/* v4+: bit 2 bus master DMA */
++#define NFC_BCHST_V3		0x010
++#define NFC_BCHST		0x020
++#define NFC_RANDMZ_V3		0x130
++#define NFC_RANDMZ		0x150
++#define NFC_VER			0x160
++#define NFC_SPARE		0x200	/* 4 system bytes per ECC step, stride 0x30 */
++#define NFC_SRAM		0x1000	/* 2 banks of 1 KiB */
++#define NFC_BANK(cs)		(0x800 + (cs) * 0x100)
++#define BANK_DATA		0x0
++#define BANK_ADDR		0x4
++#define BANK_CMD		0x8
++
++#define FMCTL_WP		BIT(8)	/* 1 = WP# inactive (writing allowed) */
++#define FMCTL_READY		BIT(9)
++#define FLCTL_XFER_READY	BIT(20)
++
++/* ------------------------------------------------------------------------------------------ */
++/* Original structure gFlashInfo: same layout in bytes, because the loader saves its bytes     */
++/* 0x08..0x7f in the "DNAN" page of the IDBlock and the FTL copies them back as they are        */
++
++#define GI_SIZE			0x100
++#define GI_VER			0x00	/* u32 NFC version */
++#define GI_PLANES		0x08	/* u8  planes used together (FTL page = planes pages) */
++#define GI_SHIFT9		0x09	/* u8  shift in FlashAddrTransform */
++#define GI_TWOPLANE_RD		0x0b	/* u8  two-plane read (not used here) */
++#define GI_LARGE		0x0c	/* u8  large page (>= 2 KiB) */
++#define GI_ROW3			0x0d	/* u8  row address on 3 bytes */
++#define GI_F		0x0f	/* u8  two-plane address mode (FlashAddrTransform) */
++#define GI_DIES			0x10	/* u8 */
++#define GI_CELL			0x11	/* u8  0 SLC, 1 MLC, 2 TLC */
++#define GI_ECC			0x12	/* u8  BCH bits per 1 KiB */
++#define GI_ATIME		0x13	/* u8  access time (ns) */
++#define GI_MANUF		0x14	/* u8  index in ManufactureIDTbl (2 = Hynix) */
++#define GI_SPP			0x15	/* u8  sectors per FTL page */
++#define GI_SPP_PHYS		0x16	/* u8  sectors per physical page */
++#define GI_STATUS_CMD		0x17	/* u8 */
++#define GI_SPB			0x18	/* u32 sectors per FTL block */
++#define GI_SPB_PHYS		0x1c	/* u32 sectors per physical block */
++#define GI_PPB			0x20	/* u32 pages per block */
++#define GI_PPDIE		0x24	/* u32 pages per die */
++#define GI_TOTAL		0x28	/* u32 total sectors */
++#define GI_CSCAP		0x2c	/* u32[4] sectors per chip select */
++#define GI_RETRY		0x4c	/* u32 != 0: read-retry available (orig: function pointer) */
++#define GI_RANDOM		0x50	/* u8  randomizer enabled */
++#define GI_BUS16		0x7c	/* u8 */
++#define GI_SYSBLK		0xa0	/* u16 first FTL blocks without randomizer (IDBlock) */
++
++/* Original structure gFtlInfo (0x12040 bytes): only the first 4 KiB are needed here, that is */
++/* the "snapshot" saved with tag 0xf400 (orig: PwrOffSaveRemapTbl/PwrOnLoadRemapTbl)         */
++/* The offsets are those of the original module (gFtlInfo = .bss+0x5d0).                      */
++
++#define FI_SNAP			0x1000
++#define FI_INIT			0x000	/* u8  1 = FTL initialised (orig: FtlInit) */
++#define FI_BBT_VER		0x004	/* u16 from tag 1 of the bad block table */
++#define FI_VERSION		0x006	/* u16 0x438 */
++#define FI_SPP			0x008	/* u16 sectors per page */
++#define FI_SPB			0x00a	/* u16 sectors per block */
++#define FI_SYSBLK		0x00c	/* u16 first block of the FTL */
++#define FI_PHYSBLK		0x00e	/* u16 physical blocks (FTL) */
++#define FI_LOGBLK		0x010	/* u16 logical blocks */
++#define FI_LOGBLK_RAW		0x012	/* u16 */
++/* wear leveling (orig: WLInit, WLWriteCntRec, QueueOut, FtlSetSysProtAddr) */
++#define FI_WL_ON		0x014	/* u16 1 */
++#define FI_WL_TRIG		0x016	/* u16 wear leveling requested */
++#define FI_EC_MIN		0x018	/* u16 lowest erase count */
++#define FI_EC_MAX		0x01a	/* u16 highest erase count */
++#define FI_WL_THR_LO		0x01c	/* u16 */
++#define FI_WL_THR		0x01e	/* u16 threshold (0x40 at the start) */
++#define FI_EC_SUM		0x020	/* u32 total erases */
++#define FI_QMODE		0x024	/* u32 how to choose the free block (0, 1, 2) */
++#define FI_LAST_LBLK		0x028	/* u16 last logical block written */
++#define FI_SYS_START		0x02c	/* u16 first physical block after the system area */
++#define FI_EC_N			0x02e	/* u16 entries of the erase count table */
++#define FI_WL_NBLK		0x030	/* u16 blocks outside the system area */
++#define FI_SYS_LBLK		0x032	/* u16 logical blocks of the system area */
++#define FI_WR_CNT		0x034	/* u32 blocks written */
++#define FI_WR_AVG		0x038	/* u32 */
++#define FI_WL_BLK		0x03c	/* u16 block of the erase counts */
++#define FI_WL_END		0x03e	/* u16 end of the counts in the block */
++#define FI_WL_PAGES		0x040	/* u16 pages of the counts */
++/* log of the exchange blocks being closed (orig: ExchLostPwrHandle) */
++#define FI_LP_BLK		0x060	/* u16 */
++#define FI_LP_POS		0x062	/* u16 */
++#define FI_LP_SEQ		0x064	/* u32 */
++#define FI_XMAP_BLK		0x068	/* u16 block of the exchange block maps */
++#define FI_XMAP_END		0x06a	/* u16 */
++#define FI_XMAP_MAGIC		0x06c	/* u32 (0x8000) */
++#define FI_XMAP_STAMP		0x070	/* u32 jiffies when saved */
++/* ring of 16 blocks of the write cache (orig: FtlCacheWrite) */
++#define FI_CR_POS		0x074	/* u32 free sector in the current block */
++#define FI_CR_IDX		0x078	/* u32 current block (0..15) */
++#define FI_CR_SEQ		0x07c	/* u32 sequence number */
++#define FI_CR_BLK		0x080	/* u16[16] */
++#define FI_CACHE_BLK		0x0a0	/* u16[32] block of each cache page */
++#define FI_CACHE_OFF		0x0e0	/* u16[32] sector in the block */
++#define FI_XCHG			0x120	/* 32 entries of 0x1c bytes: exchange blocks */
++#define FI_XCHG_SIZE		0x1c
++/* queue of the free blocks, sorted by erase count (orig: QueueIn/QueueOut) */
++#define FI_Q_RSV		0x4a0	/* u16 */
++#define FI_Q_HEAD		0x4a2	/* u16 */
++#define FI_Q_TAIL		0x4a4	/* u16 */
++#define FI_Q_CNT		0x4a6	/* u16 */
++#define FI_Q_REST		0x4a8	/* u16 blocks already used a lot, at the end of the queue */
++#define FI_Q_ARR		0x4aa	/* u16[0x400] */
++#define Q_SIZE			0x400
++#define FI_MAP_OFF		0xcac	/* u16[] sector of each map page in its block */
++#define FI_MAP_SLOT		0xd2c	/* u8[0x40] map page in each cache slot */
++#define FI_MAP_DIRTY		0xd6c	/* u32[2] cache slots to save */
++#define FI_MAP_NSLOT		0xd74	/* u16 slots of the map page cache */
++#define FI_MAP_BLK		0xd76	/* u16 block of the map pages */
++#define FI_MAP_POS		0xd78	/* u16 last map page written in the block */
++#define FI_SNAP_POS		0xd7a	/* u16 next snapshot in the snapshot block */
++#define FI_CLEAN		0xd7c	/* u16 1 = there is a valid snapshot on the flash */
++#define FI_MAP_CACHE		0xd80	/* map page cache (0x400 bytes per slot) */
++
++/* exchange block entry (orig: ExchBlkWriteMatch, GetRemap) */
++#define XE_CUR			0x00	/* u32 next sector to write in the new block */
++#define XE_END			0x04	/* u32 end of the new block (sector) */
++#define XE_OLD			0x08	/* u32 start of the old block (sector) */
++#define XE_CNT			0x0c	/* u32 rewrite counter (tag 1 and low byte of tag 0) */
++#define XE_AGE			0x10	/* u8  0 = least recently used */
++#define XE_ACTIVE		0x11	/* u8 */
++#define XE_LBLK			0x12	/* u16 logical block */
++#define XE_REMAP		0x14	/* u8  pages out of order: when closing they are copied to a 3rd block */
++
++#define TAG_BBT			0xf000
++#define TAG_CACHE		0xf100
++#define TAG_DATA		0xf200
++#define TAG_SNAPSHOT		0xf400
++#define TAG_XLOG		0xf500
++#define TAG_WL			0xa55a
++#define FTL_VERSION		0x438
++
++#define IDB_MAGIC		0xfcdc8c3b	/* first u32 of the IDBlock (RC4 of 0x0ff0aa55) */
++#define DNAN_MAGIC		0x4e414e44	/* "DNAN" */
++
++#define MAX_CS			4
++#define NCACHE			32
++#define NXCHG			32
++#define MAX_SPP_PHYS		32	/* at most 16 KiB per physical page */
++#define MAX_SPP			64
++#define MAX_MAP_PAGES		32	/* 0x4000 logical blocks */
++#define MAX_REQ_SECTORS		256
++
++/* data tables of the original module (section .data) */
++static const u16 random_seed[128] = {
++	0x576a, 0x05e8, 0x629d, 0x45a3, 0x649c, 0x4bf0, 0x2342, 0x272e,
++	0x7358, 0x4ff3, 0x73ec, 0x5f70, 0x7a60, 0x1ad8, 0x3472, 0x3612,
++	0x224f, 0x0454, 0x030e, 0x70a5, 0x7809, 0x2521, 0x48f4, 0x5a2d,
++	0x492a, 0x043d, 0x7f61, 0x3969, 0x517a, 0x3b42, 0x769d, 0x0647,
++	0x7e2a, 0x1383, 0x49d9, 0x07b8, 0x2578, 0x4eec, 0x4423, 0x352f,
++	0x5b22, 0x72b9, 0x367b, 0x24b6, 0x7e8e, 0x2318, 0x6bd0, 0x5519,
++	0x1783, 0x18a7, 0x7b6e, 0x7602, 0x4b7f, 0x3648, 0x2c53, 0x6b99,
++	0x0c23, 0x67cf, 0x7e0e, 0x4d8c, 0x5079, 0x209d, 0x244a, 0x747b,
++	0x350b, 0x0e4d, 0x7004, 0x6ac3, 0x7f3e, 0x21f5, 0x7a15, 0x2379,
++	0x1517, 0x1aba, 0x4e77, 0x15a1, 0x04fa, 0x2d61, 0x253a, 0x1302,
++	0x1f63, 0x5ab3, 0x049a, 0x5ae8, 0x1cd7, 0x4a00, 0x30c8, 0x3247,
++	0x729c, 0x5034, 0x2b0e, 0x57f2, 0x00e4, 0x575b, 0x6192, 0x38f8,
++	0x2f6a, 0x0c14, 0x45fc, 0x41df, 0x38da, 0x7ae1, 0x7322, 0x62df,
++	0x5e39, 0x0e64, 0x6d85, 0x5951, 0x5937, 0x6281, 0x33a1, 0x6a32,
++	0x3a5a, 0x2bac, 0x743a, 0x5e74, 0x3b2e, 0x7ec7, 0x4fd2, 0x5d28,
++	0x751f, 0x3ef8, 0x39b1, 0x4e49, 0x746b, 0x6ef6, 0x44be, 0x6db7,
++};
++
++/* ManufactureIDTbl: Samsung, Toshiba, Hynix, Infineon, Micron, Renesas, ST, Intel, SanDisk */
++static const u8 manufacture_id_tbl[9] = { 0xec, 0x98, 0xad, 0xc1, 0x2c, 0x07, 0x20, 0x89, 0x45 };
++#define MANUF_SAMSUNG	0
++#define MANUF_TOSHIBA	1
++#define MANUF_HYNIX	2
++#define MANUF_MICRON	4
++
++/* DeviceCode: chip code, 16-bit bus flag, capacity in sectors */
++static const struct { u8 code; u8 bus16; u32 sectors; } device_code[] = {
++	{ 0x75, 0, 0x10000 }, { 0x76, 0, 0x20000 }, { 0x79, 0, 0x40000 }, { 0x71, 0, 0x80000 },
++	{ 0xf1, 0, 0x40000 }, { 0xd1, 0, 0x40000 }, { 0xda, 0, 0x80000 }, { 0xdc, 0, 0x100000 },
++	{ 0xd3, 0, 0x200000 }, { 0xd5, 0, 0x400000 }, { 0xaa, 0, 0x80000 }, { 0xac, 0, 0x100000 },
++	{ 0xa3, 0, 0x200000 }, { 0xa5, 0, 0x400000 }, { 0xd7, 0, 0x800000 }, { 0xd9, 0, 0x1000000 },
++	{ 0x48, 0, 0x400000 }, { 0x68, 0, 0x800000 }, { 0x88, 0, 0x1000000 }, { 0xa8, 0, 0x2000000 },
++	{ 0xde, 0, 0x1000000 }, { 0x3a, 0, 0x2000000 }, { 0x3c, 0, 0x4000000 }, { 0x64, 0, 0x1000000 },
++	{ 0x84, 0, 0x2000000 }, { 0x46, 1, 0x20000 }, { 0x72, 1, 0x40000 }, { 0xb1, 1, 0x40000 },
++	{ 0xba, 1, 0x80000 }, { 0xbc, 1, 0x100000 }, { 0xb3, 1, 0x200000 }, { 0xb5, 1, 0x400000 },
++	{ 0xb7, 1, 0x800000 }, { 0xb9, 1, 0x1000000 },
++};
++
++struct rkftl_cache {			/* orig: entry of 0x14 bytes at gFtlInfo+0x9db4 */
++	bool valid;			/* +0x09 */
++	u8 age;				/* +0x08 0x1f = most recently used */
++	u32 lba;			/* +0x00 first sector of the logical page */
++	u32 bitmap;			/* +0x04 valid sectors */
++	u16 blk, off;			/* +0x0c/+0x0e position on the flash */
++	u8 *data;			/* +0x10 */
++};
++
++struct rkftl_part {
++	struct rkftl *ftl;
++	struct gendisk *disk;
++	sector_t start;
++	sector_t nr;
++	char name[24];
++};
++
++struct rkftl {
++	struct device *dev;
++	void __iomem *regs;
++	struct clk *ahb, *nfc;
++	struct mutex lock;
++	u32 ahb_khz;
++
++	u8 gi[GI_SIZE];			/* gFlashInfo */
++	u8 lsb[128];			/* orig: FlashLsbPage */
++	u8 id[MAX_CS][8];		/* orig: IDByte */
++
++	/* Hynix read-retry (orig: HynixGetReadRetryDefault, HynixReadRetrial) */
++	u8 rr_mode, rr_max, rr_nreg;
++	u8 rr_reg[8];
++	u8 rr_idx[MAX_CS];
++	s8 rr_val[MAX_CS][8][8];	/* orig: refValue1 */
++	bool rr_ok;
++
++	u8 ftl[FI_SNAP];		/* gFtlInfo: snapshot + computed fields */
++	u16 bbt_count;
++	u16 bbt_blk[2];			/* tags 4 and 5 of the bad block table */
++	u16 *bbt_list;			/* bad blocks (bbt_count entries) */
++	u16 remap_blk;			/* snapshot block (tag 7 of the bad block table) */
++	u16 *map;			/* logical block -> physical block */
++	unsigned int map_pages;
++	DECLARE_BITMAP(map_dirty, MAX_MAP_PAGES);
++	u8 *ec;				/* orig: EcTbl, erase count of each physical block (u16) */
++	unsigned int ec_size;
++	u8 *snap_tail;			/* snapshot as read: bytes from 0x1000 to the end of the page */
++	bool tables_ok;			/* everything loaded without "force" */
++	bool rebuilt;			/* tables rebuilt from the tags */
++	u16 rb_stale;			/* block to erase after the rebuild (0xffff: none) */
++	u16 rb_extra[48];		/* cache blocks beyond the 16 of the ring, still with valid pages */
++	unsigned int rb_nextra;
++	u16 *xmap;			/* orig: gExchPageRemapBuf, 0x200 bytes per entry */
++	struct rkftl_cache cache[NCACHE];
++
++	u8 *pagebuf;			/* one physical page */
++	u16 pagetag[MAX_SPP_PHYS];
++	u32 pagebuf_addr;		/* sector of the page in pagebuf, ~0 = empty */
++	u8 *bounce;			/* FTL page + spare for internal reads */
++	u16 bounce_tag[MAX_SPP];
++
++	/* writing (orig: FtlWrite and following), only with write=1 */
++	bool wr_enabled;		/* writing allowed */
++	bool wr_failed;			/* error: no more writes, tables not saved */
++	bool wr_magic;			/* orig: gFlashInfo.sysProtMagic = "NAND" */
++	u32 sys_prot_addr;		/* orig: gFlashInfo.sysProtAddr (physical sector) */
++	u32 sys_end_lba;		/* end of the system area (backup): nothing is written below */
++	u16 sys_prot_blk;		/* orig: gsysProtBlk */
++	u32 rsvd_lba;			/* orig: gFlashInfo+0x98 (start of the writable area) */
++	u8 *wbuf;			/* FTL page for FtlCacheFree */
++	u8 *cbuf;			/* FTL page for FlashCopyProg */
++	u8 *pbuf;			/* FTL page for the tables */
++	u8 *reqbuf;			/* write request */
++	u64 n_prog, n_erase, n_wsec;
++
++	struct blk_mq_tag_set tag_set;
++	struct rkftl_part *part;
++	unsigned int nparts;
++	u64 n_read_err, n_retry_ok, n_corr_max, n_stall, n_stall_wr;
++	u32 stall_cnt;				/* for test_stall */
++	struct dentry *dbg_dir;
++	u32 dbg_blk, dbg_sec;			/* debugfs "block": physical block to show */
++};
++
++/* ------------------------------------------------------------------------------------------ */
++/* access to the fields of the original structures                                           */
++
++static inline u8 g8(struct rkftl *f, unsigned int o) { return f->gi[o]; }
++static inline u16 g16(struct rkftl *f, unsigned int o) { return get_unaligned_le16(&f->gi[o]); }
++static inline u32 g32(struct rkftl *f, unsigned int o) { return get_unaligned_le32(&f->gi[o]); }
++static inline void sg8(struct rkftl *f, unsigned int o, u8 v) { f->gi[o] = v; }
++static inline void sg16(struct rkftl *f, unsigned int o, u16 v) { put_unaligned_le16(v, &f->gi[o]); }
++static inline void sg32(struct rkftl *f, unsigned int o, u32 v) { put_unaligned_le32(v, &f->gi[o]); }
++
++static inline u16 f16(struct rkftl *f, unsigned int o) { return get_unaligned_le16(&f->ftl[o]); }
++static inline u32 f32(struct rkftl *f, unsigned int o) { return get_unaligned_le32(&f->ftl[o]); }
++static inline void sf16(struct rkftl *f, unsigned int o, u16 v) { put_unaligned_le16(v, &f->ftl[o]); }
++static inline void sf32(struct rkftl *f, unsigned int o, u32 v) { put_unaligned_le32(v, &f->ftl[o]); }
++
++#define gver(f)		g32(f, GI_VER)
++#define dbg(f, fmt, ...) do { if (debug) dev_info((f)->dev, fmt, ##__VA_ARGS__); } while (0)
++
++static inline u32 nfc_rd(struct rkftl *f, unsigned int o) { return readl(f->regs + o); }
++static inline void nfc_wr(struct rkftl *f, unsigned int o, u32 v) { writel(v, f->regs + o); }
++
++/* ------------------------------------------------------------------------------------------ */
++/* controller                                                                                 */
++
++static void nfc_cs(struct rkftl *f, unsigned int cs)		/* orig: FlashCs */
++{
++	nfc_wr(f, NFC_FMCTL, (nfc_rd(f, NFC_FMCTL) & ~0xffu) | (1u << cs));
++}
++
++static void nfc_deselect(struct rkftl *f)
++{
++	nfc_wr(f, NFC_FMCTL, nfc_rd(f, NFC_FMCTL) & ~0xffu);
++}
++
++static int nfc_wait_ready(struct rkftl *f)			/* orig: FlashWaitBusy (read) */
++{
++	u32 v;
++	int ret = readl_poll_timeout(f->regs + NFC_FMCTL, v, v & FMCTL_READY, 1, 500000);
++
++	if (ret)
++		dev_err_ratelimited(f->dev, "NAND not ready (FMCTL=%08x)\n", v);
++	return ret;
++}
++
++static void nfc_cmd(struct rkftl *f, unsigned int cs, u32 c) { nfc_wr(f, NFC_BANK(cs) + BANK_CMD, c); }
++static void nfc_addr(struct rkftl *f, unsigned int cs, u32 a) { nfc_wr(f, NFC_BANK(cs) + BANK_ADDR, a); }
++
++/* orig: FlashTimingCfg (branch version != 2) */
++static void nfc_timing(struct rkftl *f)
++{
++	u32 mhz = f->ahb_khz / 1000, t10, cyc, a, w, b, x;
++
++	if (mhz < 80)
++		mhz = 80;
++	if (mhz - 1 > 0x1f2)
++		return;
++	t10 = 10000 / mhz;				/* period in tenths of ns */
++	cyc = (g8(f, GI_ATIME) * 10 - 1 + t10) / t10;
++	cyc = cyc < 4 ? 3 : cyc - 1;
++	a = (cyc - cyc / 3) & 0x3f;
++	w = 0x1000 | a << 5;
++	if (a * t10 < 0x96) {
++		a = (t10 + 0x95) / t10;
++		w = (w & ~0x7e0u) | (a & 0x3f) << 5;
++	}
++	b = ((w & 0x7ff) >> 5) < cyc ? (cyc - ((w & 0x7ff) >> 5)) & 0x1f : 1;
++	x = (w & ~0x1fu) | b;
++	if ((b + 1) * t10 <= 0x81)
++		x = (x & ~0x1fu) | ((x + 1) & 0x1f);
++	nfc_wr(f, NFC_FMWAIT, x);
++	dbg(f, "ATime %u ns, AHB %u kHz, FMWAIT %08x\n", g8(f, GI_ATIME), f->ahb_khz, x);
++}
++
++/* orig: BchSel */
++static void nfc_bch_sel(struct rkftl *f, unsigned int bits)
++{
++	u32 v;
++
++	nfc_wr(f, NFC_FLCTL, 1);
++	sg8(f, GI_ECC, bits);
++	v = nfc_rd(f, NFC_BCHCTL);
++	v &= ~BIT(18);
++	switch (bits) {
++	case 16: v &= ~BIT(4); break;
++	case 24: v |= BIT(4); break;
++	case 40: v = (v & ~BIT(4)) | BIT(18); break;
++	case 60: v |= BIT(4) | BIT(18); break;
++	}
++	nfc_wr(f, NFC_BCHCTL, v | 1);
++}
++
++/* orig: FlashSetRandomizer (called with the row just addressed) */
++static void nfc_randomizer(struct rkftl *f, u32 row)
++{
++	u32 sec = g8(f, GI_SPP_PHYS) * row;
++	u32 thr = g32(f, GI_SPB) * g8(f, GI_DIES) * g16(f, GI_SYSBLK);
++	bool on = g8(f, GI_RANDOM) && sec >= thr;
++	u32 v;
++
++	if (gver(f) > 5) {
++		v = random_seed[row & 0x7f];
++		if (on)
++			v |= 0xc0000000;
++		nfc_wr(f, NFC_RANDMZ, v);
++	} else {
++		v = (on ? 0xaed401 : 0xaed400) | (row & 0xff) << 1;
++		nfc_wr(f, gver(f) == 3 ? NFC_RANDMZ_V3 : NFC_RANDMZ, v);
++	}
++}
++
++/* orig: FlashGetColAddr */
++static u32 nfc_col(struct rkftl *f, u32 sec)
++{
++	u32 step;
++
++	switch (g8(f, GI_ECC)) {
++	case 8: case 16: step = 0x420; break;
++	case 14: case 24: step = 0x42e; break;
++	case 40: step = 0x44a; break;
++	case 60: step = 0x46d; break;
++	default: step = 0x404; break;
++	}
++	return ((((g8(f, GI_SPP_PHYS) - 1) & sec) >> 1) * step) >> g8(f, GI_BUS16);
++}
++
++static inline u32 pow2_up(u32 x)	/* (x-1 | x>>1) + 1 as in the original */
++{
++	return ((x - 1) | (x >> 1)) + 1;
++}
++
++/* orig: FlashAddrTransform */
++static void nfc_addr_transform(struct rkftl *f, u32 page, u32 *plane_off, u32 *blk, u32 *pg)
++{
++	u32 ppb = g32(f, GI_PPB), ppd = g32(f, GI_PPDIE), sh = g8(f, GI_SHIFT9);
++
++	*pg = ((page >> 1) >> sh) % ppb;
++	if (!g8(f, GI_F)) {
++		u32 t = (page >> sh) % ppd;
++
++		*blk = (((2 * ppb - 1) | ppb) + 1) * (t / (2 * ppb));
++		*plane_off = pow2_up(ppb);
++	} else {
++		u32 t = (page >> (sh + 1)) % (ppd >> 1);
++
++		*blk = pow2_up(ppb) * (t / ppb);
++		*plane_off = ppd >> 1;
++	}
++}
++
++/* orig: FlashSkipAddrGap */
++static u32 nfc_skip_gap(struct rkftl *f, u32 row)
++{
++	u32 v, ppd = g32(f, GI_PPDIE);
++
++	if (g8(f, GI_MANUF) == MANUF_TOSHIBA)
++		v = g8(f, GI_F);
++	else if (g8(f, GI_MANUF) != MANUF_SAMSUNG || g8(f, GI_SPP_PHYS) < 16 || g8(f, GI_CELL) != 1)
++		return row;
++	else
++		v = g32(f, GI_RETRY);
++	if (!v && ppd * g8(f, GI_SPP_PHYS) < g32(f, GI_CSCAP))
++		row += ppd * (row / ppd);
++	return row;
++}
++
++/* from global sector to chip select + sector in the chip; -1 if outside */
++static int nfc_chip(struct rkftl *f, u32 sec, u32 *in_chip)
++{
++	int cs;
++
++	for (cs = 0; cs < MAX_CS; cs++) {
++		u32 cap = g32(f, GI_CSCAP + 4 * cs);
++
++		if (sec < cap) {
++			*in_chip = sec;
++			return cs;
++		}
++		sec -= cap;
++	}
++	return -1;
++}
++
++/* row address of the physical page of sector "sec" of the chip (orig: FlashReadCmd/FlashProgCmd) */
++static u32 nfc_row(struct rkftl *f, u32 gsec, u32 sec)
++{
++	u32 page = sec / g8(f, GI_SPP_PHYS), row;
++
++	if (g8(f, GI_PLANES) < 2 ||
++	    gsec < g32(f, GI_SPB) * g8(f, GI_DIES) * g16(f, GI_SYSBLK)) {
++		u32 ppb = g32(f, GI_PPB);
++
++		row = pow2_up(ppb) * (page / ppb) + page % ppb;
++	} else {
++		u32 poff, blk, pg, ppd = g32(f, GI_PPDIE);
++
++		nfc_addr_transform(f, page, &poff, &blk, &pg);
++		row = poff * (page & 1) + pg + blk + ppd * (page / ppd);
++	}
++	return nfc_skip_gap(f, row);
++}
++
++/* orig: FlashReadCmd (branch without two-plane read). Returns the row. */
++static u32 nfc_read_cmd(struct rkftl *f, unsigned int cs, u32 gsec, u32 sec)
++{
++	u32 col = nfc_col(f, sec), row = nfc_row(f, gsec, sec);
++
++	nfc_cmd(f, cs, 0x00);
++	if (!g8(f, GI_LARGE)) {
++		nfc_addr(f, cs, 0);
++		nfc_addr(f, cs, row & 0xff);
++		nfc_addr(f, cs, (row >> 8) & 0xff);
++		nfc_addr(f, cs, (row >> 16) & 0xff);
++	} else {
++		nfc_addr(f, cs, col & 0xff);
++		nfc_addr(f, cs, (col >> 8) & 0xff);
++		nfc_addr(f, cs, row & 0xff);
++		nfc_addr(f, cs, (row >> 8) & 0xff);
++		if (g8(f, GI_ROW3))
++			nfc_addr(f, cs, (row >> 16) & 0xff);
++		nfc_cmd(f, cs, 0x30);
++	}
++	nfc_randomizer(f, row);
++	return row;
++}
++
++/* orig: FlashXferStart, 1 KiB (2 sectors) from/to SRAM bank "bank", without DMA */
++static void nfc_xfer_start(struct rkftl *f, unsigned int cs, unsigned int bank, bool wr)
++{
++	u32 bch = nfc_rd(f, NFC_BCHCTL), fl;
++
++	if (gver(f) < 4) {
++		nfc_wr(f, NFC_BCHCTL, bch | 1);
++		bch &= ~1u;
++	}
++	bch = (bch & 0xffffff15) | (cs & 7) << 5 | (u32)wr << 1;
++	fl = (u32)wr << 1 | 0xc | (bank & 1) << 4 | 1 << 5 | 0x400;
++	if (!g8(f, GI_ECC))
++		fl |= 0x4c00;
++	if (gver(f) > 3) {
++		if (!g8(f, GI_LARGE)) {
++			bch |= 0x10000;
++			fl = (fl & ~0x60u) | 0x200000 | 2 << 5;
++		}
++		nfc_wr(f, NFC_MTRANS_CFG, nfc_rd(f, NFC_MTRANS_CFG) & ~4u);
++	}
++	nfc_wr(f, NFC_BCHCTL, bch);
++	nfc_wr(f, NFC_FLCTL, fl);
++}
++
++static int nfc_xfer_wait(struct rkftl *f)			/* orig: FlashXferComp */
++{
++	u32 v;
++	int ret = readl_poll_timeout(f->regs + NFC_FLCTL, v, v & FLCTL_XFER_READY, 0, 100000);
++
++	if (ret)
++		dev_err_ratelimited(f->dev, "NFC transfer stuck (FLCTL=%08x)\n", v);
++	return ret;
++}
++
++/*
++ * orig: FlashReadPage (path without DMA, alternating SRAM banks). Reads a whole physical page:
++ * "sec" is the global sector of the first sector of the page. Returns the highest number of bits
++ * corrected in an ECC step, -EBADMSG if a step cannot be corrected, other < 0 on error.
++ */
++static int nfc_read_page(struct rkftl *f, u32 sec, u8 *data, u16 *tags)
++{
++	unsigned int spp = g8(f, GI_SPP_PHYS), steps = spp / 2, i;
++	u32 in_chip, st;
++	int cs, ret, maxerr = 0;
++	bool fail = false;
++
++	cs = nfc_chip(f, sec, &in_chip);
++	if (cs < 0)
++		return -ERANGE;
++	ret = nfc_wait_ready(f);
++	if (ret)
++		return ret;
++	nfc_cs(f, cs);
++	sg8(f, GI_STATUS_CMD, 0x70);
++	nfc_read_cmd(f, cs, sec, in_chip);
++	ret = nfc_wait_ready(f);
++	if (ret)
++		goto out;
++	nfc_cs(f, cs);
++	if (gver(f) > 3 && (nfc_rd(f, NFC_MTRANS_CFG) & 4))
++		nfc_wr(f, NFC_MTRANS_CFG, nfc_rd(f, NFC_MTRANS_CFG) & ~4u);
++
++	nfc_xfer_start(f, cs, 0, false);
++	for (i = 0; i < steps; i++) {
++		unsigned int bank = i & 1;
++		u32 sp;
++
++		ret = nfc_xfer_wait(f);
++		if (ret)
++			goto out;
++		st = nfc_rd(f, gver(f) == 3 ? NFC_BCHST_V3 : NFC_BCHST);
++		if (i + 1 < steps)
++			nfc_xfer_start(f, cs, bank ^ 1, false);
++		if (g8(f, GI_ECC)) {
++			if (st & BIT(2)) {
++				fail = true;
++			} else {
++				int n = (st & 0xff) >> 3;
++
++				if (gver(f) > 5)
++					n |= ((st >> 27) & 1) << 5;
++				maxerr = max(maxerr, n);
++			}
++		}
++		if (data)
++			memcpy_fromio(data + i * 1024, f->regs + NFC_SRAM + bank * 0x400, 1024);
++		sp = nfc_rd(f, NFC_SPARE + bank * 0x30);
++		if (tags) {
++			tags[2 * i] = sp & 0xffff;
++			tags[2 * i + 1] = sp >> 16;
++		}
++	}
++	ret = fail ? -EBADMSG : maxerr;
++out:
++	nfc_deselect(f);
++	return ret;
++}
++
++static void nfc_wp(struct rkftl *f, bool unlock)
++{
++	u32 v = nfc_rd(f, NFC_FMCTL);
++
++	nfc_wr(f, NFC_FMCTL, unlock ? v | FMCTL_WP : v & ~FMCTL_WP);
++	if (unlock)
++		ndelay(200);
++}
++
++/* set level "lvl" of the read-retry table on chip "cs" (orig: HynixSetRRPara) */
++static int nfc_hynix_set(struct rkftl *f, int cs, unsigned int lvl)
++{
++	int r;
++
++	if (nfc_wait_ready(f))
++		return -ETIMEDOUT;
++	nfc_cs(f, cs);
++	/*
++	 * With WP# active the Hynix NAND ignores 36h...16h and read-retry changes nothing (seen on the
++	 * MT-101: 11 451 unreadable sectors in the partition kernel, none this way). The original always
++	 * keeps WP# inactive; here only for the read registers, with no program or erase command in
++	 * between. Always, also with write=1: program and erase put WP# back at the end, and with
++	 * writing enabled the partition kernel could not be read any more (and a block copy would have
++	 * copied the damaged pages).
++	 */
++	nfc_wp(f, true);
++	nfc_cmd(f, cs, 0x36);
++	for (r = 0; r < f->rr_nreg; r++) {
++		nfc_addr(f, cs, f->rr_reg[r]);
++		ndelay(200);
++		nfc_wr(f, NFC_BANK(cs) + BANK_DATA, (u8)f->rr_val[cs][lvl][r]);
++	}
++	nfc_cmd(f, cs, 0x16);
++	nfc_wp(f, false);
++	nfc_deselect(f);
++	f->rr_idx[cs] = lvl;
++	return 0;
++}
++
++/*
++ * Put all the chips back to level 0 (factory values) before leaving the NAND: when the module is
++ * unloaded, if the probe fails and at shutdown. The registers stay in the chip even after the
++ * module: after a failed probe, the next load started from level 0 for the driver but not for the
++ * chip, and could not even read the IDBlock (the read-retry table is known only after reading it).
++ */
++static void nfc_hynix_reset_levels(struct rkftl *f)
++{
++	int cs;
++
++	if (!f->rr_ok)
++		return;
++	for (cs = 0; cs < MAX_CS; cs++)
++		if (f->rr_idx[cs] && nfc_hynix_set(f, cs, 0))
++			dev_warn(f->dev, "read-retry: level 0 not restored on cs%d\n", cs);
++}
++
++/* orig: HynixReadRetrial (first round: change level until the page can be read) */
++static int nfc_hynix_retry(struct rkftl *f, u32 sec, u8 *data, u16 *tags)
++{
++	u32 in_chip;
++	int cs = nfc_chip(f, sec, &in_chip), i, ret = -EBADMSG;
++
++	if (cs < 0)
++		return -ERANGE;
++	for (i = 0; i < f->rr_max; i++) {
++		unsigned int idx = f->rr_idx[cs] + 1 >= f->rr_max ? 0 : f->rr_idx[cs] + 1;
++
++		if (nfc_hynix_set(f, cs, idx))
++			return -ETIMEDOUT;
++		ret = nfc_read_page(f, sec, data, tags);
++		dbg(f, "read-retry 0x%x cs%d level %u: %d\n", sec, cs, idx, ret);
++		if (ret >= 0 || ret != -EBADMSG)
++			break;
++	}
++	/*
++	 * Back to level 0 right away (the original stays at the level that worked). The registers stay
++	 * in the chip even after a warm restart, and the boot ROM, which knows nothing about read-retry,
++	 * cannot read the IDBlock at another level and goes to Maskrom: it happened with a watchdog
++	 * restart, which does not go through shutdown(). It costs a few more reads on the few pages
++	 * that need read-retry.
++	 */
++	if (f->rr_idx[cs] && nfc_hynix_set(f, cs, 0))
++		dev_warn_ratelimited(f->dev, "read-retry: level 0 not restored on cs%d\n", cs);
++	return ret;
++}
++
++/* orig: FlashReadEnhanced, for one physical page: attempts as in the original */
++static int nfc_read_page_retry(struct rkftl *f, u32 sec, u8 *data, u16 *tags)
++{
++	int ret = nfc_read_page(f, sec, data, tags), stalls;
++	u8 at;
++
++	/*
++	 * NFC transfer stuck (sometimes, once every few hundred MiB read, FLCTL without the ready bit
++	 * after 100 ms): the page is read again from the start, with a new read command. Otherwise the
++	 * error would reach the block layer.
++	 */
++	for (stalls = 0; ret == -ETIMEDOUT && stalls < 3; stalls++) {
++		f->n_stall++;
++		usleep_range(1000, 2000);
++		ret = nfc_read_page(f, sec, data, tags);
++	}
++	if (stalls)
++		dev_warn_ratelimited(f->dev, "read 0x%x done after %d stalls: %d\n",
++				     sec, stalls, ret);
++	if (ret != -EBADMSG)
++		goto done;
++	dbg(f, "read 0x%x failed (current level cs %u)\n", sec,
++	    f->rr_idx[max(nfc_chip(f, sec, &(u32){0}), 0)]);
++	if (g8(f, GI_RANDOM)) {		/* page written without randomizer? */
++		sg8(f, GI_RANDOM, 0);
++		ret = nfc_read_page(f, sec, data, tags);
++		dbg(f, "  without randomizer: %d\n", ret);
++		sg8(f, GI_RANDOM, 1);
++		if (ret >= 0)
++			goto ok;
++		if (!g32(f, GI_RETRY)) {
++			ret = nfc_read_page(f, sec, data, tags);
++			if (ret >= 0)
++				goto ok;
++		}
++	}
++	if (g32(f, GI_RETRY) && f->rr_ok) {
++		int round;
++
++		/*
++		 * The original goes through the levels once. On the MT-101 some borderline pages can be read
++		 * 8 times out of 10: here the round is repeated up to 3 times (it only reads).
++		 */
++		for (round = 0; round < 3; round++) {
++			ret = nfc_hynix_retry(f, sec, data, tags);
++			if (ret >= 0)
++				goto ok;
++			if (ret != -EBADMSG)
++				break;
++		}
++	}
++	at = g8(f, GI_ATIME);		/* last attempt: slower timing */
++	if (at < 0x28) {
++		sg8(f, GI_ATIME, at + 6);
++		nfc_timing(f);
++		ret = nfc_read_page(f, sec, data, tags);
++		sg8(f, GI_ATIME, at);
++		nfc_timing(f);
++		if (ret >= 0)
++			goto ok;
++	}
++	f->n_read_err++;
++	dev_err_ratelimited(f->dev, "unreadable page, physical sector 0x%x\n", sec);
++	if (debug && g8(f, GI_RANDOM)) {
++		/* diagnosis: raw data without randomizer (a page never written is almost all 0xff) */
++		unsigned int len = g8(f, GI_SPP_PHYS) * 512, j, zeros = 0, ff = 0;
++		u8 *b = kmalloc(len, GFP_KERNEL);
++		u16 t[64];
++
++		if (b) {
++			sg8(f, GI_RANDOM, 0);
++			nfc_read_page(f, sec, b, t);
++			sg8(f, GI_RANDOM, 1);
++			for (j = 0; j < len; j++) {
++				zeros += hweight8((u8)~b[j]);
++				ff += b[j] == 0xff;
++			}
++			dev_info(f->dev, "  raw 0x%x: %u bits at 0 of %u, %u bytes 0xff, tags %04x %04x %04x %04x, start %*phN\n",
++				 sec, zeros, len * 8, ff, t[0], t[1], t[2], t[3], 16, b);
++			kfree(b);
++		}
++	}
++	return ret;
++ok:
++	f->n_retry_ok++;
++	dbg(f, "page 0x%x read at the second attempt\n", sec);
++done:
++	if (ret >= 0 && ret > f->n_corr_max)
++		f->n_corr_max = ret;
++	return ret;
++}
++
++/*
++ * orig: FlashReadEnhanced. Reads n sectors from physical sector "sec" (FTL space: chips one after
++ * the other). tags: one u16 per sector. Returns 0 or an error.
++ */
++static int flash_read(struct rkftl *f, u32 sec, unsigned int n, void *data, u16 *tags)
++{
++	unsigned int spp = g8(f, GI_SPP_PHYS);
++	int err = 0;
++
++	while (n) {
++		u32 base = sec - sec % spp, off = sec - base;
++		unsigned int cnt = min_t(unsigned int, spp - off, n);
++		int ret = 0;
++
++		if (f->pagebuf_addr != base) {
++			f->pagebuf_addr = ~0u;
++			ret = nfc_read_page_retry(f, base, f->pagebuf, f->pagetag);
++			if (ret >= 0)
++				f->pagebuf_addr = base;
++		}
++		if (ret < 0) {
++			err = ret;
++			if (data)
++				memset(data, 0, cnt * 512);
++			if (tags)
++				memset(tags, 0, cnt * 2);
++		} else {
++			if (data)
++				memcpy(data, f->pagebuf + off * 512, cnt * 512);
++			if (tags)
++				memcpy(tags, f->pagetag + off, cnt * 2);
++		}
++		if (data)
++			data += cnt * 512;
++		if (tags)
++			tags += cnt;
++		sec += cnt;
++		n -= cnt;
++	}
++	return err;
++}
++
++static void nfc_read_id(struct rkftl *f, unsigned int cs, u8 *id)	/* orig: FlashReadID */
++{
++	int i;
++
++	nfc_cs(f, cs);
++	nfc_cmd(f, cs, 0xff);
++	nfc_wait_ready(f);
++	nfc_cmd(f, cs, 0x90);
++	nfc_addr(f, cs, 0);
++	ndelay(500);
++	for (i = 0; i < 6; i++)
++		id[i] = nfc_rd(f, NFC_BANK(cs) + BANK_DATA);
++	nfc_deselect(f);
++	if (id[0] && id[0] != 0xff)
++		dev_info(f->dev, "CS%u: ID %6ph\n", cs, id);
++}
++
++/* ------------------------------------------------------------------------------------------ */
++/* geometry: orig FlashInit, BuildFlashLsbPageTable, ReloadFlashInfo                         */
++
++static void build_lsb_table(struct rkftl *f)		/* orig: BuildFlashLsbPageTable */
++{
++	unsigned int i;
++	u8 m = g8(f, GI_MANUF);
++
++	if (!g8(f, GI_LARGE) || !g8(f, GI_CELL)) {
++		for (i = 0; i < 128; i++)
++			f->lsb[i] = i;
++		return;
++	}
++	if (g8(f, GI_CELL) != 1) {
++		for (i = 0; i < 128; i++)
++			f->lsb[i] = i < 2 ? i : (i - 1) * 3;
++		return;
++	}
++	if (m == MANUF_HYNIX || (m == MANUF_SAMSUNG && g8(f, GI_SPP_PHYS) < 16) ||
++	    (m == MANUF_MICRON && gver(f) > 5)) {
++		for (i = 0; i < 128; i++)
++			f->lsb[i] = i < 4 ? i : 2 * i - ((i & 1) ? 3 : 2);
++	} else {
++		for (i = 0; i < 128; i++)
++			f->lsb[i] = i < 2 ? i : 2 * i - 1;
++	}
++	/* (Micron L74/L84 table left out: the MT-101 does not need it) */
++}
++
++static void hynix_retry_default(struct rkftl *f, int mode)	/* orig: HynixGetReadRetryDefault */
++{
++	static const u8 m3[8] = { 0xcc, 0xbf, 0xaa, 0xab, 0xcd, 0xad, 0xae, 0xaf };
++	int i;
++
++	f->rr_mode = mode;
++	f->rr_max = 7;
++	f->rr_nreg = 4;
++	memset(f->rr_val, 0, sizeof(f->rr_val));
++	memset(f->rr_idx, 0, sizeof(f->rr_idx));
++	for (i = 0; i < 4; i++)
++		f->rr_reg[i] = 0xac + i;
++	if (mode == 1) {
++		f->rr_reg[0] = 0xa7;
++	} else if (mode == 2) {
++		f->rr_max = 8;
++		f->rr_nreg = 8;
++		for (i = 0; i < 8; i++)
++			f->rr_reg[i] = 0xb0 + i;
++	} else if (mode == 3) {
++		f->rr_max = 8;
++		f->rr_nreg = 8;
++		memcpy(f->rr_reg, m3, 8);
++	}
++}
++
++/* orig: ReloadFlashInfo + FlashReloadReadRetryInfo: "DNAN" page written by the loader */
++static int reload_flash_info(struct rkftl *f, u32 sec, u8 *buf)
++{
++	if (flash_read(f, sec, 1, buf, NULL))
++		return -EIO;
++	if (get_unaligned_le32(buf + 0x10) != DNAN_MAGIC || buf[0x24] != g8(f, GI_MANUF) ||
++	    buf[0x1c] != g8(f, GI_LARGE) || get_unaligned_le16(buf + 0x14) != 0x120)
++		return -ENOENT;
++	if (g8(f, GI_MANUF) == MANUF_HYNIX && g32(f, GI_RETRY)) {
++		if (buf[0x90] == 0 && buf[0x91] == 0 && buf[0x92] == 0x3c && buf[0x93] == 0xff) {
++			int c;
++
++			memcpy(f->rr_val, buf + 0x94, sizeof(f->rr_val));
++			f->rr_ok = true;
++			/* the chip may still be at another level (previous kernel, Android) */
++			for (c = 0; c < MAX_CS; c++)
++				if (g32(f, GI_CSCAP + 4 * c) && nfc_hynix_set(f, c, 0))
++					dev_warn(f->dev, "read-retry: level 0 not set on cs%d\n", c);
++			if (debug) {
++				int l;
++
++				for (c = 0; c < MAX_CS; c++)
++					dev_info(f->dev, "CS%d: %u sectors\n", c, g32(f, GI_CSCAP + 4 * c));
++				for (c = 0; c < MAX_CS; c++)
++					for (l = 0; l < f->rr_max; l++)
++						dev_info(f->dev, "read-retry cs%d level %d: %*phN\n", c, l,
++							 f->rr_nreg, f->rr_val[c][l]);
++			}
++		} else {
++			dev_warn(f->dev, "no read-retry table in the DNAN page: read-retry disabled\n");
++		}
++	}
++	memcpy(&f->gi[0x08], buf + 0x18, 0x78);
++	return 0;
++}
++
++static int flash_init(struct rkftl *f)				/* orig: FlashInit */
++{
++	unsigned int cs, i, planes, sysblk, dieshift = 0, ver;
++	int dev_idx = 0x21, ret = -ENODEV;
++	u32 retry_saved, blk, total;
++	u8 *buf = f->bounce;
++
++	memset(f->gi, 0, sizeof(f->gi));
++	f->pagebuf_addr = ~0u;
++
++	/* controller version */
++	nfc_wr(f, NFC_FMCTL, 0);
++	ver = 2;
++	if (!(nfc_rd(f, NFC_FMCTL) & 0xff)) {
++		nfc_wr(f, NFC_FMCTL, 0xff);
++		if ((nfc_rd(f, NFC_FMCTL) & 0xff) == 0xff) {
++			ver = 3;
++			nfc_wr(f, NFC_FMCTL, 0x2000);
++			if (nfc_rd(f, NFC_FMCTL) & 0x2000)
++				ver = (nfc_rd(f, NFC_VER) & 0xfffff) >> 16;
++		}
++	}
++	sg32(f, GI_VER, ver);
++	/* the original writes 0x100 (WP# inactive): here WP# stays active, only reading */
++	nfc_wr(f, NFC_FMCTL, 0);
++	dev_info(f->dev, "NFC controller version %u (VER=%08x)\n", ver, nfc_rd(f, NFC_VER));
++	if (ver < 3) {
++		dev_err(f->dev, "NFC controller v2 (RK29) not supported\n");
++		return -ENODEV;
++	}
++	nfc_wr(f, ver == 3 ? NFC_RANDMZ_V3 : NFC_RANDMZ, 0);
++	sg8(f, GI_ATIME, 0x28);
++	nfc_timing(f);
++
++	total = 0;
++	for (cs = 0; cs < MAX_CS; cs++) {
++		u8 *id = f->id[cs];
++
++		nfc_read_id(f, cs, id);
++		for (i = 0; i < ARRAY_SIZE(device_code); i++) {
++			bool b16 = device_code[i].code == (u8)(id[1] - 0x10);
++
++			if (device_code[i].code == id[1] || b16) {
++				dev_idx = i;
++				sg32(f, GI_CSCAP + 4 * cs, device_code[i].sectors);
++				sg8(f, GI_BUS16, b16 ? 1 : device_code[i].bus16);
++				sg8(f, GI_DIES, 1);
++				break;
++			}
++		}
++		total += g32(f, GI_CSCAP + 4 * cs);
++	}
++	sg32(f, GI_TOTAL, total);
++	nfc_wr(f, NFC_FMCTL, (nfc_rd(f, NFC_FMCTL) & ~BIT(12)) | (g8(f, GI_BUS16) & 1) << 12);
++
++	sg8(f, GI_MANUF, 0xff);
++	for (i = 0; i < ARRAY_SIZE(manufacture_id_tbl); i++) {
++		if (manufacture_id_tbl[i] == f->id[0][0]) {
++			sg8(f, GI_MANUF, i == 7 ? MANUF_MICRON : i == 8 ? MANUF_TOSHIBA : i);
++			break;
++		}
++	}
++	sg8(f, GI_ROW3, 1);
++	sg8(f, GI_ECC, 40);
++	sg8(f, GI_PLANES, 1);
++	if (dev_idx > 3) {
++		sg8(f, GI_LARGE, 1);
++		if (dev_idx == 4)
++			sg8(f, GI_ROW3, 0);
++	}
++	if (!g8(f, GI_LARGE)) {
++		sg8(f, GI_SPP_PHYS, 1);
++		sg32(f, GI_SPB_PHYS, 0x20);
++	} else {
++		u8 b2 = f->id[0][2], b3 = f->id[0][3];
++		u32 spb = 0x80u << ((b3 & 0x3f) >> 4);
++
++		sg8(f, GI_CELL, (b2 & 0xf) >> 2);
++		sg8(f, GI_SPP_PHYS, 2u << (b3 & 3));
++		if (spb == 0x80)
++			spb = (g8(f, GI_CELL) + 1) * g8(f, GI_SPP_PHYS) * 0x40;
++		sg32(f, GI_SPB_PHYS, spb);
++		dieshift = b2 & 3;
++		planes = 1u << ((b2 & 0x3f) >> 4);
++		sg8(f, GI_PLANES, (g8(f, GI_MANUF) == MANUF_TOSHIBA || planes > 2) ? 2 : planes);
++	}
++
++	/* read-retry: Hynix only (the MT-101 has H27UCG8T2A, ID ad de 94 da 74 c4 -> mode 3) */
++	sg32(f, GI_RETRY, 0);
++	if (g8(f, GI_MANUF) == MANUF_HYNIX) {
++		const u8 *id = f->id[0];
++		int mode = -1;
++
++		if (id[1] == 0xde && id[2] == 0x94 && id[3] == 0xd2 && id[4] == 0x04)
++			mode = 0;
++		if (id[1] == 0xd7 && id[2] == 0x94 && id[3] == 0xda && id[4] == 0x74)
++			mode = 1;
++		if ((id[1] == 0xd7 && id[2] == 0x94 && id[3] == 0x91 && id[4] == 0x60) ||
++		    (id[1] == 0xde && id[2] == 0x94 && id[3] == 0xeb && id[4] == 0x74))
++			mode = 2;
++		if (id[1] == 0xde && id[2] == 0x94 && id[3] == 0xda && id[4] == 0x74)
++			mode = 3;
++		if (mode >= 0) {
++			sg32(f, GI_RETRY, 1);
++			hynix_retry_default(f, mode);
++		}
++	} else if (g8(f, GI_MANUF) != 0xff) {
++		dev_warn(f->dev, "read-retry of manufacturer %u not implemented\n", g8(f, GI_MANUF));
++	}
++
++	planes = g8(f, GI_PLANES);
++	if (planes * g8(f, GI_SPP_PHYS) < 8)
++		planes = 8 / g8(f, GI_SPP_PHYS);
++	retry_saved = g32(f, GI_RETRY);
++	sysblk = planes;
++	sg8(f, GI_SPP, g8(f, GI_SPP_PHYS) * planes);
++	sg32(f, GI_SPB, g32(f, GI_SPB_PHYS) * planes);
++	sg32(f, GI_PPB, g32(f, GI_SPB_PHYS) / g8(f, GI_SPP_PHYS));
++	sg16(f, GI_SYSBLK, 0xffff);
++	sg32(f, GI_PPDIE, (g32(f, GI_CSCAP) / g8(f, GI_SPP_PHYS)) >> dieshift);
++	if (g8(f, GI_MANUF) == 0xff) {
++		dev_err(f->dev, "unknown NAND manufacturer (ID %6ph)\n", f->id[0]);
++		return -ENODEV;
++	}
++	if (!total) {
++		dev_err(f->dev, "no NAND chip recognised\n");
++		return -ENODEV;
++	}
++
++	/* IDBlock in the first 50 blocks: sector 0 = magic, sector 1 = flash parameters */
++	for (blk = 0; blk < 50; blk++) {
++		u32 sec = g32(f, GI_SPB_PHYS) * blk;
++		u8 ecc;
++
++		nfc_bch_sel(f, 24);
++		f->pagebuf_addr = ~0u;
++		if (flash_read(f, sec, 4, buf, NULL)) {
++			nfc_bch_sel(f, 16);
++			f->pagebuf_addr = ~0u;
++			if (flash_read(f, sec, 4, buf, NULL)) {
++				nfc_bch_sel(f, 40);
++				f->pagebuf_addr = ~0u;
++				if (ver <= 5 || flash_read(f, sec, 4, buf, NULL))
++					continue;
++			}
++		}
++		ecc = buf[0x3ed];
++		if (get_unaligned_le32(buf) != IDB_MAGIC || get_unaligned_le16(buf + 0x20a) != 0x4b52)
++			continue;
++		if (!(g8(f, GI_ECC) == ecc ||
++		      ((ver > 5 || !ecc) && (ecc == 60 || ecc == 40 || !ecc))))
++			continue;
++
++		dev_info(f->dev, "IDBlock in block %u: BCH %u, page %u sectors, block %u sectors\n",
++			 blk, ecc, buf[0x3ec], get_unaligned_le16(buf + 0x3ea));
++		sg8(f, GI_ATIME, buf[0x3e9]);
++		/* orig: blocks of the IDBlock area (u16 at the start of sector 1; gFlashInfo+0xa0).
++		 * The original clears the fields at +2 and +4 (gFlashInfo+0x98/+0x9c) after the
++		 * DNAN page: the logical area always starts at 0. */
++		sysblk = get_unaligned_le16(buf + 0x200);
++		if (g8(f, GI_LARGE)) {
++			sg32(f, GI_SPB_PHYS, get_unaligned_le16(buf + 0x3ea));
++			sg8(f, GI_SPP_PHYS, buf[0x3ec]);
++		}
++		sg8(f, GI_SPP, g8(f, GI_SPP_PHYS) * planes);
++		sg32(f, GI_SPB, g32(f, GI_SPB_PHYS) * planes);
++		sg32(f, GI_PPB, g32(f, GI_SPB) / g8(f, GI_SPP));
++		sg32(f, GI_PPDIE, (g32(f, GI_CSCAP) / g8(f, GI_SPP_PHYS)) >> dieshift);
++		if (g8(f, GI_SPP_PHYS) > MAX_SPP_PHYS || !g8(f, GI_SPP_PHYS)) {
++			dev_err(f->dev, "physical page of %u sectors not supported\n", g8(f, GI_SPP_PHYS));
++			return -EINVAL;
++		}
++		{
++			u16 off = get_unaligned_le16(buf + 0x260);
++			u8 *ib = buf + 0x800;	/* second half of the buffer */
++
++			ret = -ENOENT;
++			if (off) {
++				u32 q = off >> 2, r = off - 4 * q, v;
++
++				build_lsb_table(f);
++				sec = g32(f, GI_SPB_PHYS) * blk;	/* with the block read from the IDB */
++				v = g8(f, GI_LARGE) ? g8(f, GI_SPP_PHYS) * f->lsb[q & 0x7f] + r : off;
++				f->pagebuf_addr = ~0u;
++				ret = reload_flash_info(f, sec + v, ib);
++				if (ret) {
++					v = g8(f, GI_SPP_PHYS) * q + r;
++					f->pagebuf_addr = ~0u;
++					ret = reload_flash_info(f, sec + v, ib);
++				}
++			}
++			if (ret) {
++				/* orig: HynixGetChipDefaultValue + HynixBuildReadRetryTable (OTP) */
++				dev_warn(f->dev, "the loader's DNAN page was not found: geometry from the ID\n");
++				if (g8(f, GI_MANUF) == MANUF_HYNIX && g32(f, GI_RETRY))
++					dev_warn(f->dev, "Hynix read-retry table from the OTP not implemented\n");
++			} else {
++				dev_info(f->dev, "flash parameters from the loader's DNAN page\n");
++			}
++			ret = 0;
++		}
++		sg8(f, GI_ECC, ecc);
++		if (!ecc) {
++			sg8(f, GI_RANDOM, 0);
++			dev_warn(f->dev, "IDBlock without ECC: case not verified\n");
++		}
++		break;
++	}
++	if (blk == 50) {
++		dev_err(f->dev, "IDBlock not found in the first 50 blocks\n");
++		return -ENODEV;
++	}
++
++	nfc_timing(f);
++	if (g8(f, GI_PLANES) > 1 && !g8(f, GI_F))
++		sysblk = (sysblk + 1) >> 1;		/* in FTL blocks (two planes) */
++	sg32(f, GI_RETRY, retry_saved);
++	sg16(f, GI_SYSBLK, sysblk);
++	f->sys_prot_addr = g32(f, GI_SPB) * sysblk - 1;	/* orig: initial sysProtAddr */
++	f->rsvd_lba = 0;
++	nfc_bch_sel(f, g8(f, GI_ECC));
++	total = 0;
++	for (cs = 0; cs < MAX_CS; cs++) {
++		u32 unit = g32(f, GI_SPB) * g8(f, GI_DIES), cap = g32(f, GI_CSCAP + 4 * cs);
++
++		if (unit && cap)
++			cap = cap / unit * unit;
++		sg32(f, GI_CSCAP + 4 * cs, cap);
++		total += cap;
++	}
++	sg32(f, GI_TOTAL, total);
++	f->pagebuf_addr = ~0u;
++
++	if (g8(f, GI_SPP) > MAX_SPP || !g8(f, GI_SPP) || !g32(f, GI_SPB) || !g32(f, GI_PPB)) {
++		dev_err(f->dev, "invalid geometry: page %u, block %u sectors\n",
++			g8(f, GI_SPP), g32(f, GI_SPB));
++		return -EINVAL;
++	}
++	if (g8(f, GI_TWOPLANE_RD))
++		dev_warn(f->dev, "the loader asks for two-plane reads: here one plane at a time is read\n");
++	dev_info(f->dev,
++		 "NAND: %u sectors, FTL page %u (physical %u), block %u, BCH %u, randomizer %u, planes %u, IDB blocks %u, read-retry %s\n",
++		 total, g8(f, GI_SPP), g8(f, GI_SPP_PHYS), g32(f, GI_SPB), g8(f, GI_ECC),
++		 g8(f, GI_RANDOM), g8(f, GI_PLANES), g16(f, GI_SYSBLK),
++		 !g32(f, GI_RETRY) ? "no" : f->rr_ok ? "Hynix" : "without table");
++	return ret;
++}
++
++/* ------------------------------------------------------------------------------------------ */
++/* FTL                                                                                        */
++
++static inline u32 spb(struct rkftl *f) { return f16(f, FI_SPB); }
++static inline u32 spp(struct rkftl *f) { return f16(f, FI_SPP); }
++
++/* orig: FtlVarInit (only the fields needed for reading) */
++static void ftl_var_init(struct rkftl *f)
++{
++	memset(f->ftl, 0, sizeof(f->ftl));
++	sf16(f, FI_SYSBLK, g16(f, GI_SYSBLK));
++	sf16(f, FI_VERSION, FTL_VERSION);
++	sf16(f, FI_SPP, g8(f, GI_SPP));
++	sf16(f, FI_SPB, (u16)(g32(f, GI_SPB) * g8(f, GI_DIES)));
++	sf16(f, FI_PHYSBLK, g32(f, GI_TOTAL) / (u16)(g32(f, GI_SPB) * g8(f, GI_DIES)));
++}
++
++/* orig: GetBadBlkTbl (without synchronising the two copies again, which writes) */
++static int ftl_get_bbt(struct rkftl *f)
++{
++	u32 b = spb(f), last[2] = { ~0u, ~0u }, blk, pg, chosen, r0, r1;
++	u16 tag[8];
++	u8 *buf = f->bounce;
++	int found = -1, err, i;
++
++	for (blk = f16(f, FI_SYSBLK); blk < f16(f, FI_SYSBLK) + 0x32u; blk++) {
++		int nerr = 0;
++
++		for (pg = 0; pg < b; pg += spp(f)) {
++			err = flash_read(f, blk * b + pg, 1, NULL, tag);
++			if (!err) {
++				if (tag[0] != TAG_BBT)
++					break;
++				if (pg == 0)
++					found++;
++				if (found >= 0)	/* (the original also writes last[-1] here) */
++					last[found] = blk * b + pg;
++			} else if (++nerr > 5) {
++				break;
++			}
++		}
++		if (found > 0)
++			break;
++	}
++	if (found < 0) {
++		dev_err(f->dev, "bad block table not found\n");
++		return -ENOENT;
++	}
++	r0 = last[0] % b;
++	r1 = last[1] % b;
++	chosen = (r0 == r1 || last[1] == ~0u || (last[0] != ~0u && r1 < r0)) ? last[0] : last[1];
++	err = flash_read(f, chosen, 8, buf, tag);
++	if (err) {
++		dev_err(f->dev, "bad block table unreadable\n");
++		return err;
++	}
++	if (r0 != r1 && last[1] != ~0u)
++		dev_warn(f->dev, "the two copies of the bad block table differ (the newer one is used)\n");
++	f->pagebuf_addr = ~0u;
++	sf16(f, FI_BBT_VER, tag[1]);
++	sf16(f, FI_LOGBLK, tag[2]);
++	sf16(f, FI_LOGBLK_RAW, tag[2]);
++	f->remap_blk = tag[7];
++	f->bbt_blk[0] = tag[4];
++	f->bbt_blk[1] = tag[5];
++	f->bbt_count = 0;
++	for (i = 0; i < 0x800; i++) {
++		if (get_unaligned_le16(buf + 2 * i) == 0xffff)
++			break;
++		f->bbt_count++;
++	}
++	kvfree(f->bbt_list);
++	f->bbt_list = kvmalloc_array(max_t(u16, f->bbt_count, 1), 2, GFP_KERNEL);
++	if (!f->bbt_list)
++		return -ENOMEM;
++	for (i = 0; i < f->bbt_count; i++)
++		f->bbt_list[i] = get_unaligned_le16(buf + 2 * i);
++	dev_info(f->dev, "bad block table in block %u: %u bad, %u logical blocks, FTL table in block %u\n",
++		 chosen / b, f->bbt_count, tag[2], tag[7]);
++	if ((f16(f, FI_BBT_VER) >> 8) != 4 || f16(f, FI_LOGBLK) >= f16(f, FI_PHYSBLK) ||
++	    f16(f, FI_LOGBLK) < f16(f, FI_PHYSBLK) / 2 || f->bbt_count > f16(f, FI_PHYSBLK) / 4) {
++		dev_err(f->dev, "invalid bad block table (ver %04x, logical %u, physical %u)\n",
++			f16(f, FI_BBT_VER), f16(f, FI_LOGBLK), f16(f, FI_PHYSBLK));
++		return -EINVAL;
++	}
++	return 0;
++}
++
++/* orig: LoadWLEcInfo: erase count of each physical block (needed for writing) */
++static int ftl_load_wl(struct rkftl *f)
++{
++	u32 n = f16(f, FI_WL_PAGES), end = f16(f, FI_WL_END), b = spb(f), p = spp(f), off, i;
++	u16 tag[2];
++
++	if (!n || n * p > end || end > b || n * p * 512 > 0x10000)
++		return -EINVAL;
++	kvfree(f->ec);
++	f->ec_size = n * p * 512;
++	f->ec = kvmalloc(f->ec_size, GFP_KERNEL);
++	if (!f->ec)
++		return -ENOMEM;
++	off = end - n * p;
++	for (i = 0; i < n; i++, off += p) {
++		if (flash_read(f, f16(f, FI_WL_BLK) * b + off, p, f->ec + i * p * 512, f->bounce_tag))
++			return -EIO;
++		memcpy(tag, f->bounce_tag, sizeof(tag));
++		if (tag[0] != TAG_WL || tag[1] != i)
++			return -EINVAL;
++	}
++	return 0;
++}
++
++/* orig: ExchPageRemapLoadData */
++static int ftl_load_xmap(struct rkftl *f)
++{
++	u32 p = spp(f), n, off, left = 0x40, i;
++
++	memset(f->xmap, 0xff, 0x8000);
++	sf32(f, FI_XMAP_MAGIC, 0x8000);
++	if (f16(f, FI_XMAP_BLK) == 0xffff || f16(f, FI_XMAP_END) > spb(f))
++		return -ENOENT;
++	n = (p + 0x3f) / p;
++	if (p * n > f16(f, FI_XMAP_END))
++		return -EINVAL;
++	off = f16(f, FI_XMAP_END) - p * n;
++	for (i = 0; i < n; i++, off += p) {
++		u32 cnt = min(p, left);
++
++		left -= cnt;
++		if (i * p * 512 + cnt * 512 > 0x8000)
++			return -EINVAL;
++		if (flash_read(f, f16(f, FI_XMAP_BLK) * spb(f) + off, cnt,
++			       (u8 *)f->xmap + i * p * 512, f->bounce_tag) ||
++		    f->bounce_tag[0] != i || f->bounce_tag[1] != n ||
++		    f->bounce_tag[2] != (f32(f, FI_XMAP_MAGIC) & 0xffff) ||
++		    f->bounce_tag[3] != (f32(f, FI_XMAP_STAMP) & 0xffff))
++			return -EINVAL;
++	}
++	return 0;
++}
++
++static unsigned int ftl_xchg_active(struct rkftl *f)
++{
++	unsigned int k, n = 0;
++
++	for (k = 0; k < NXCHG; k++)
++		n += !!f->ftl[FI_XCHG + k * FI_XCHG_SIZE + XE_ACTIVE];
++	return n;
++}
++
++/* orig: FtlCacheOpen, age update (LRU) */
++static void ftl_cache_touch(struct rkftl *f, struct rkftl_cache *c)
++{
++	int k;
++
++	for (k = 0; k < NCACHE; k++)
++		if (c->age < f->cache[k].age)
++			f->cache[k].age--;
++	c->age = 0x1f;
++}
++
++/* orig: FtlCacheOpen without flushing (for loading: NULL if full) */
++static struct rkftl_cache *ftl_cache_open(struct rkftl *f, u32 lba)
++{
++	u32 page = lba - lba % spp(f);
++	int k, free = -1;
++
++	for (k = 0; k < NCACHE; k++) {
++		if (f->cache[k].valid && f->cache[k].lba == page) {
++			ftl_cache_touch(f, &f->cache[k]);
++			return &f->cache[k];
++		}
++		if (!f->cache[k].valid && free < 0)
++			free = k;
++	}
++	if (free < 0)
++		return NULL;
++	f->cache[free].valid = true;
++	f->cache[free].lba = page;
++	ftl_cache_touch(f, &f->cache[free]);
++	return &f->cache[free];
++}
++
++/* orig: PwrOnLoadCacheData */
++static int ftl_load_cache(struct rkftl *f)
++{
++	int k;
++
++	for (k = 0; k < NCACHE; k++) {
++		u16 blk = f16(f, FI_CACHE_BLK + 2 * k), off = f16(f, FI_CACHE_OFF + 2 * k);
++		u16 *t = f->bounce_tag;
++		struct rkftl_cache *c;
++		u32 base, lba, bm;
++
++		if (!blk)
++			continue;
++		base = blk * spb(f);
++		if (flash_read(f, base + off, 6, NULL, t) || (t[0] & 0xff00) != TAG_CACHE)
++			return -EINVAL;
++		lba = t[2] | (u32)t[3] << 16;
++		bm = t[4] | (u32)t[5] << 16;
++		if (!bm)
++			return -EINVAL;
++		c = ftl_cache_open(f, lba);
++		if (!c)
++			return -ENOSPC;
++		c->bitmap = bm;
++		c->blk = blk;
++		c->off = off;
++		if (flash_read(f, base + off, spp(f), c->data, NULL))
++			return -EIO;
++		dbg(f, "cache %d: LBA 0x%x mask %08x from block %u+%u\n", k, c->lba, bm, blk, off);
++	}
++	return 0;
++}
++
++/*
++ * Tables rebuilt from the tags, READ-ONLY (orig: GetRemapTbl, ExchBlkRecovery, FtlCacheRecovery).
++ * Needed when the flash has no valid snapshot: after Android, the recovery or the loader opened the
++ * FTL and did not close it (switched off with the key, power cut). The original then closes the
++ * exchange blocks by copying and puts the free blocks in the queue: this part only rebuilds what is
++ * needed for reading (map, open exchange blocks, cache). For writing see ftl_rebuild_rw().
++ *
++ * Tags of the first page of each block (one u16 per sector, sectors 0-7):
++ *   0 = 0xf2xx data block (xx = bits 16-23 of the counter), 1 = counter (bits 0-15),
++ *   2 = logical block, 3 = old physical block, 4 = the block itself, 6 = logical page,
++ *   7 = erase count; 0xf1xx cache block, 0xf5xx log of the exchange blocks.
++ * For each logical block the block with the highest counter counts. If that block is not full (last
++ * page empty) and the old block in tag 3 belongs to the same logical block, the logical block is
++ * "being exchanged": the pages written in the new block (tag 6 = logical page) replace the old
++ * ones, the others are read from the old block.
++ */
++static inline unsigned int xe(unsigned int k, unsigned int o)
++{
++	return FI_XCHG + k * FI_XCHG_SIZE + o;
++}
++
++static inline u16 xm_get(struct rkftl *f, unsigned int k, unsigned int i)
++{
++	return le16_to_cpu(((__le16 *)f->xmap)[(k * 0x100 + i) & 0x3fff]);
++}
++
++static inline void xm_set(struct rkftl *f, unsigned int k, unsigned int i, u16 v)
++{
++	((__le16 *)f->xmap)[(k * 0x100 + i) & 0x3fff] = cpu_to_le16(v);
++}
++
++struct rb_pair { u16 old, nw; };
++
++static inline u32 rb_cnt(const u16 *t) { return (t[0] & 0xff) << 16 | t[1]; }
++
++static bool rb_bad(struct rkftl *f, u16 b)
++{
++	unsigned int i;
++
++	for (i = 0; i < f->bbt_count; i++)
++		if (f->bbt_list[i] == b)
++			return true;
++	return false;
++}
++
++/* orig: FFFPage: first free sector (page with tag 0xffff) of the block, b if full */
++/*
++ * Is the block full and complete, or still to be closed? The last page is enough: an exchange with
++ * pages out of order is closed one page before the end (ftl_write_page), so in a full block that is
++ * out of order only the last page is (exchange in order up to page 255, then another page, or a
++ * fill interrupted and resumed after a rebuild). Reading all the pages of each full block took
++ * 220 s on the tablet.
++ */
++static bool rb_full_in_order(struct rkftl *f, u16 blk)
++{
++	u32 b = spb(f), p = spp(f);
++	u16 t[8];
++
++	/* last page readable and written (pages are written in order): full block */
++	if (flash_read(f, blk * b + b - p, 8, NULL, t) || t[0] == 0xffff)
++		return false;
++	return t[6] == 0xffff || t[6] == b / p - 1;
++}
++
++static u32 rb_first_free(struct rkftl *f, u16 blk)
++{
++	u32 b = spb(f), p = spp(f), off;
++	u16 t[1];
++
++	for (off = 0; off < b; off += p)
++		if (!flash_read(f, blk * b + off, 1, NULL, t) && t[0] == 0xffff)
++			break;
++	return off;
++}
++
++static int ftl_rebuild_rw(struct rkftl *f, const unsigned long *used, u16 *ec_tag,
++			  const u16 *ring, unsigned int nring, u32 ring_seq, u16 lblk, u32 lseq,
++			  u16 stale);
++
++static int ftl_rebuild(struct rkftl *f)
++{
++	u32 b = spb(f), p = spp(f), nlog = f16(f, FI_LOGBLK), nphys = f16(f, FI_PHYSBLK);
++	u32 *cnt = NULL, *seen = NULL, nseen = 0, lseq = 0, npair = 0, nmap = 0, nlost = 0;
++	struct { u32 seq; u16 blk; } *cb = NULL;
++	struct rb_pair *pr = NULL;
++	unsigned int ncb = 0, nx = 0, ncache = 0, first = 0, k, i, j;
++	u16 *t = f->bounce_tag, lblk = 0xffff, pb, *ec_tag = NULL, *ring = NULL, stale = 0xffff;
++	unsigned long t0 = jiffies, *used = NULL;
++	int ret = -ENOMEM;
++
++	if (nlog > 0x4000 || !nlog || nphys > 0x10000) {
++		dev_err(f->dev, "rebuild: %u logical blocks not supported\n", nlog);
++		return -EINVAL;
++	}
++	dev_warn(f->dev, "rebuilding the tables from the tags (like GetRemapTbl)\n");
++	f->tables_ok = false;
++	f->rebuilt = true;
++	f->rb_stale = 0xffff;
++	f->map_pages = (nlog + 0x1ff) >> 9;
++	kvfree(f->map);
++	f->map = kvcalloc(f->map_pages, 0x400, GFP_KERNEL);
++	cnt = kvcalloc(nlog, sizeof(*cnt), GFP_KERNEL);
++	/*
++	 * One pair per logical block, one entry per physical block: no fixed limits. With 1024 pairs a
++	 * NAND with 1135 rewritten blocks silently lost the open exchanges found last: the pages out of
++	 * order were read from the wrong place, and closing made the error permanent.
++	 */
++	pr = kvcalloc(nlog, sizeof(*pr), GFP_KERNEL);
++	cb = kvcalloc(nphys, sizeof(*cb), GFP_KERNEL);
++	ring = kvcalloc(nphys, sizeof(*ring), GFP_KERNEL);
++	used = kvcalloc(BITS_TO_LONGS(nphys), sizeof(long), GFP_KERNEL);
++	ec_tag = kvmalloc_array(nphys, sizeof(*ec_tag), GFP_KERNEL);
++	if (!f->map || !cnt || !pr || !cb || !ring || !used || !ec_tag)
++		goto out;
++	memset(ec_tag, 0xff, nphys * sizeof(*ec_tag));
++	memset(&f->ftl[FI_XCHG], 0, NXCHG * FI_XCHG_SIZE);
++	memset(f->xmap, 0xff, 0x8000);
++	for (k = 0; k < NCACHE; k++) {
++		f->cache[k].valid = false;
++		f->cache[k].bitmap = 0;
++		f->cache[k].age = k;
++	}
++
++	/* 1. first page of each block (orig: GetRemapTbl, first loop) */
++	for (pb = f16(f, FI_SYSBLK); pb < nphys; pb++) {
++		u32 c;
++
++		if (pb == f->remap_blk || pb == f->bbt_blk[0] || pb == f->bbt_blk[1] || rb_bad(f, pb))
++			continue;
++		if (flash_read(f, pb * b, 8, NULL, t))
++			continue;
++		if (t[0] != 0xffff && t[7] != 0xffff)	/* orig: SetBlkEcCount */
++			ec_tag[pb] = t[7];
++		c = rb_cnt(t);
++		switch (t[0] & 0xff00) {
++		case TAG_DATA: {
++			u16 l = t[2], cur, o, n;
++
++			if (l >= nlog)
++				break;
++			cur = le16_to_cpu(((__le16 *)f->map)[l]);
++			if (!cur) {
++				((__le16 *)f->map)[l] = cpu_to_le16(pb);
++				cnt[l] = c;
++				nmap++;
++				if (t[3] < nphys && t[3] != pb && npair < nlog) {
++					pr[npair].old = t[3];	/* exchange from the old block t3 */
++					pr[npair++].nw = t[4];
++				}
++				break;
++			}
++			if (c > cnt[l]) {		/* this is the newer one */
++				o = t[3];
++				n = t[4];
++				((__le16 *)f->map)[l] = cpu_to_le16(pb);
++				cnt[l] = c;
++			} else {			/* the one already in the map is right */
++				if (flash_read(f, cur * b, 8, NULL, t))
++					break;
++				o = t[3];
++				n = t[4];
++			}
++			/* pair (old, new): replaces the one of the block that was in the map */
++			for (i = 0; i < npair; i++)
++				if (pr[i].nw == cur)
++					break;
++			if (i == npair) {
++				if (npair == nlog) {	/* impossible: one pair per logical block */
++					ret = -ENOSPC;
++					goto out;
++				}
++				npair++;
++			}
++			pr[i].old = o;
++			pr[i].nw = n;
++			break;
++		}
++		case TAG_CACHE:
++			if (ncb < nphys) {
++				cb[ncb].seq = c;
++				cb[ncb++].blk = pb;
++			}
++			break;
++		case 0xf500:				/* log of the exchange blocks */
++			if (c >= lseq) {
++				lseq = c;
++				lblk = pb;
++			}
++			break;
++		}
++		if (!(pb & 0x3ff))
++			cond_resched();
++	}
++
++	/*
++	 * orig: ExchBlkRecovery. The last entry of the 0xf5 log is a "start" (new, old, third, logical
++	 * block) without its "end": the exchange was being put together in the third block. The old and
++	 * the new one are still intact (they become free only after the "end"): go back to the exchange
++	 * and discard the third one, perhaps incomplete.
++	 */
++	if (lblk != 0xffff) {
++		u32 ff = rb_first_free(f, lblk);
++
++		if (ff && !flash_read(f, lblk * b + ff - p, 8, NULL, t) && t[2] && t[3] && t[4] &&
++		    t[2] < nphys && t[3] < nphys && t[4] < nphys && t[5] < nlog) {
++			u16 nw = t[2], ol = t[3], th = t[4], l = t[5];
++			u16 cur = le16_to_cpu(((__le16 *)f->map)[l]);
++
++			if (cur == th || cur == nw) {
++				stale = th;
++				((__le16 *)f->map)[l] = cpu_to_le16(nw);
++				if (!flash_read(f, nw * b, 8, NULL, t))
++					cnt[l] = rb_cnt(t);
++				for (i = 0; i < npair; i++)
++					if (pr[i].nw == th || pr[i].nw == nw)
++						break;
++				if (i == npair) {
++					if (npair == nlog) {
++						ret = -ENOSPC;
++						goto out;
++					}
++					npair++;
++				}
++				pr[i].old = ol;
++				pr[i].nw = nw;
++				dev_warn(f->dev, "rebuild: merge of logical block %u interrupted: exchange %u -> %u again, block %u is discarded\n",
++					 l, ol, nw, th);
++			}
++		}
++	}
++
++	/* 2. pairs still open (orig: GetRemapTbl, check of the pairs) */
++	for (i = 0; i < npair; i++) {
++		u16 o = pr[i].old, n = pr[i].nw, lo;
++
++		if (!n || n == o || n >= nphys || o >= nphys)
++			goto drop;
++		/* new block fully written and in order: complete, no exchange */
++		if (rb_full_in_order(f, n))
++			continue;
++		if (flash_read(f, o * b, 3, NULL, t))
++			goto drop;
++		if ((t[0] & 0xff00) == TAG_DATA) {
++			lo = t[2];
++		} else if (t[0] == 0xffff && t[2] == 0xffff) {
++			/* old block never written (or erased): it counts as 0xff, if nobody else uses it */
++			if (flash_read(f, n * b, 3, NULL, t))
++				goto drop;
++			lo = t[2];
++			for (j = 0; j < nlog; j++)
++				if (le16_to_cpu(((__le16 *)f->map)[j]) == o)
++					goto drop;
++		} else {
++			goto drop;
++		}
++		if (flash_read(f, n * b, 3, NULL, t) || t[2] != lo || lo >= nlog)
++			goto drop;
++		if (le16_to_cpu(((__le16 *)f->map)[lo]) != n) {
++			dev_warn(f->dev, "rebuild: pair %u->%u of logical block %u is not in the map\n",
++				 o, n, lo);
++			goto drop;
++		}
++		/* 3. exchange entry (orig: ExchBlkRecovery, without the closing copy) */
++		if (nx == NXCHG) {
++			dev_err(f->dev, "rebuild: more than %u open exchange blocks\n", NXCHG);
++			ret = -ENOSPC;
++			goto out;
++		}
++		{
++			u32 ff = rb_first_free(f, n), off, cur_cnt = 0;
++
++			k = nx++;
++			sf32(f, xe(k, XE_CUR), n * b + ff);
++			sf32(f, xe(k, XE_END), (n + 1) * b);
++			sf32(f, xe(k, XE_OLD), o * b);
++			f->ftl[xe(k, XE_AGE)] = k;
++			sf16(f, xe(k, XE_LBLK), lo);
++			for (off = 0; off < ff; off += p) {
++				u16 pg;
++
++				if (flash_read(f, n * b + off, 8, NULL, t)) {
++					nlost++;
++					dev_warn(f->dev, "rebuild: page 0x%x of exchange block %u unreadable: read from the old block\n",
++						 n * b + off, n);
++					continue;
++				}
++				pg = t[6] == 0xffff ? off / p : t[6];
++				if (pg >= b / p)
++					continue;
++				cur_cnt = rb_cnt(t);
++				xm_set(f, k, pg, off / p);
++				if (pg != off / p)
++					f->ftl[xe(k, XE_REMAP)] = 1;
++			}
++			sf32(f, xe(k, XE_CNT), cur_cnt);
++			f->ftl[xe(k, XE_ACTIVE)] = 1;
++			dev_info(f->dev, "rebuild: exchange %u, logical block %u: new %u (%u pages written), old %u%s\n",
++				 k, lo, n, ff / p, o, f->ftl[xe(k, XE_REMAP)] ? ", out of order" : "");
++		}
++		continue;
++drop:
++		/* n incomplete but without exchange: normal only if n is not the block in the map */
++		if (n && n < nphys && n != o && !flash_read(f, n * b, 3, NULL, t) && t[2] < nlog &&
++		    le16_to_cpu(((__le16 *)f->map)[t[2]]) == n)
++			dev_warn(f->dev, "rebuild: logical block %u: block %u is incomplete and the old one %u is not valid\n",
++				 t[2], n, o);
++	}
++	/* 4. write cache (orig: GetRemapTbl, ring of 16; FtlCacheRecovery) */
++	for (i = 1; i < ncb; i++)			/* in counter order */
++		for (j = i; j && cb[j - 1].seq > cb[j].seq; j--)
++			swap(cb[j - 1], cb[j]);
++	if (ncb) {
++		/*
++		 * only the newest consecutive sequence, even beyond the 16 of the ring: while an exhausted ring
++		 * is rewritten the old blocks still have valid pages. Every superseded page has a newer entry
++		 * (new page or bitmap 0) in the sequence.
++		 */
++		first = ncb - 1;
++		while (first > 0 && cb[first - 1].seq + 1 == cb[first].seq)
++			first--;
++	}
++	if (ncb) {		/* one entry for each page of the cache blocks */
++		seen = kvmalloc_array((ncb - first) * (b / p), sizeof(*seen), GFP_KERNEL);
++		if (!seen) {
++			ret = -ENOMEM;
++			goto out;
++		}
++	}
++	for (i = ncb; i-- > first;) {
++		u16 blk = cb[i].blk;
++		int off;
++
++		for (off = b - p; off >= 0 && ncache < NCACHE; off -= p) {
++			u32 lba, bm, s;
++			struct rkftl_cache *c;
++
++			if (flash_read(f, blk * b + off + 2, 4, NULL, t) || t[0] == 0xffff)
++				continue;
++			lba = t[0] | (u32)t[1] << 16;
++			for (s = 0; s < nseen; s++)
++				if (seen[s] == lba)
++					break;
++			if (s < nseen)
++				continue;
++			seen[nseen++] = lba;
++			bm = t[2] | (u32)t[3] << 16;
++			if (!bm)			/* page already flushed to the data block */
++				continue;
++			if (lba % p || lba >= nlog * b) {
++				dev_warn(f->dev, "rebuild: cache page with invalid LBA 0x%x\n", lba);
++				continue;
++			}
++			c = ftl_cache_open(f, lba);
++			if (!c)
++				break;
++			c->bitmap = bm;
++			c->blk = blk;
++			c->off = off;
++			if (flash_read(f, blk * b + off, p, c->data, NULL)) {
++				dev_warn(f->dev, "rebuild: cache page 0x%x unreadable, ignored\n",
++					 blk * b + off);
++				c->valid = false;
++				c->bitmap = 0;
++				continue;
++			}
++			ncache++;
++		}
++	}
++	f->pagebuf_addr = ~0u;
++	sf16(f, FI_CLEAN, 0);
++	if ((wr_param || dry_run) && !nlost) {
++		unsigned int n = ncb - first;
++
++		for (i = 0; i < n; i++)
++			ring[i] = cb[first + i].blk;
++		ret = ftl_rebuild_rw(f, used, ec_tag, ring, n, n ? cb[ncb - 1].seq : 0, lblk, lseq,
++				     stale);
++		if (ret) {
++			dev_err(f->dev, "rebuild for writing failed (%d): read-only\n", ret);
++			f->tables_ok = false;
++		}
++	} else if (wr_param) {
++		dev_err(f->dev, "rebuild with lost pages: read-only\n");
++	}
++	dev_warn(f->dev, "rebuild: %u logical blocks of %u in the map, %u open exchanges, %u pages in cache (%u cache blocks), %u pages lost, %u ms\n",
++		 nmap, nlog, nx, ncache, ncb - first, nlost, jiffies_to_msecs(jiffies - t0));
++	ret = 0;
++out:
++	kvfree(cnt);
++	kvfree(pr);
++	kvfree(cb);
++	kvfree(ring);
++	kvfree(seen);
++	kvfree(used);
++	kvfree(ec_tag);
++	return ret;
++}
++
++/* rebuild=2 with a valid snapshot: rebuild and compare the map (test of the code) */
++static int ftl_rebuild_check(struct rkftl *f)
++{
++	u32 nlog = f16(f, FI_LOGBLK), l, diff = 0;
++	u16 *old = kvmemdup(f->map, f->map_pages * 0x400, GFP_KERNEL);
++	int ret;
++
++	if (!old)
++		return -ENOMEM;
++	ret = ftl_rebuild(f);
++	if (!ret) {
++		for (l = 0; l < nlog; l++) {
++			u16 a = le16_to_cpu(((__le16 *)old)[l]), c = le16_to_cpu(((__le16 *)f->map)[l]);
++
++			if (a == c)
++				continue;
++			if (diff++ < 20)
++				dev_warn(f->dev, "comparison: logical block %u, snapshot %u, rebuilt %u\n",
++					 l, a, c);
++		}
++		dev_warn(f->dev, "comparison with the snapshot: %u logical blocks differ of %u\n",
++			 diff, nlog);
++	}
++	kvfree(old);
++	return ret;
++}
++
++/* orig: PwrOnLoadRemapTbl */
++static int ftl_load_tables(struct rkftl *f)
++{
++	u32 b = spb(f), p = spp(f), base = f->remap_blk * b, pos, k;
++	u16 *t = f->bounce_tag;
++	u8 *snap = f->bounce;
++	u16 logblk_raw = f16(f, FI_LOGBLK_RAW), logblk = f16(f, FI_LOGBLK);
++	u32 geo = f32(f, FI_SPP);
++	int ret;
++
++	/* the last snapshot is the page before the first free page of the block */
++	for (pos = 0; pos < b; pos += p) {
++		if (!flash_read(f, base + pos, 1, NULL, t) && t[0] == 0xffff)
++			break;
++	}
++	if (!pos) {
++		dev_err(f->dev, "no FTL snapshot in block %u\n", f->remap_blk);
++		return rebuild ? ftl_rebuild(f) : -ENOENT;
++	}
++	ret = flash_read(f, base + pos - p, p, snap, t);
++	if (ret || t[0] != TAG_SNAPSHOT) {
++		dev_err(f->dev, "invalid FTL snapshot (block %u page %u, tag %04x): FTL not closed cleanly?\n",
++			f->remap_blk, (pos - p) / p, t[0]);
++		return rebuild ? ftl_rebuild(f) : -EINVAL;
++	}
++	if (get_unaligned_le16(snap + FI_VERSION) != FTL_VERSION ||
++	    get_unaligned_le16(snap + FI_LOGBLK_RAW) != logblk_raw ||
++	    get_unaligned_le32(snap + FI_SPP) != geo) {
++		dev_err(f->dev, "incompatible snapshot (version %04x)\n",
++			get_unaligned_le16(snap + FI_VERSION));
++		return -EINVAL;
++	}
++	memcpy(f->ftl, snap, FI_SNAP);
++	f->ftl[FI_INIT] = 1;		/* orig: FtlInit, after PwrOnLoadRemapTbl */
++	f->tables_ok = true;
++	sf16(f, FI_SNAP_POS, pos);	/* orig: PwrOnLoadRemapTbl */
++	sf16(f, FI_CLEAN, 0);
++	kvfree(f->snap_tail);
++	f->snap_tail = p * 512 > FI_SNAP ? kvmemdup(snap + FI_SNAP, p * 512 - FI_SNAP, GFP_KERNEL) : NULL;
++	dev_info(f->dev, "FTL snapshot: block %u page %u\n", f->remap_blk, (pos - p) / p);
++	if (f16(f, FI_LOGBLK) != logblk)
++		dev_warn(f->dev, "logical blocks: %u in the bad block table, %u in the snapshot\n",
++			 logblk, f16(f, FI_LOGBLK));
++
++	/* pages of the logical -> physical map */
++	if (f16(f, FI_LOGBLK) > 0x4000) {
++		dev_err(f->dev, "%u logical blocks: map larger than the cache, not supported\n", f16(f, FI_LOGBLK));
++		return -EINVAL;
++	}
++	f->map_pages = (f16(f, FI_LOGBLK) + 0x1ff) >> 9;
++	f->map = kvcalloc(f->map_pages, 0x400, GFP_KERNEL);
++	if (!f->map)
++		return -ENOMEM;
++	for (k = 0; k < f->map_pages; k++) {
++		ret = flash_read(f, f16(f, FI_MAP_BLK) * b + f16(f, FI_MAP_OFF + 2 * k), 2,
++				 (u8 *)f->map + k * 0x400, t);
++		if (ret || t[0] != k) {
++			dev_err(f->dev, "page %u of the map unreadable\n", k);
++			return -EIO;
++		}
++	}
++
++	ret = ftl_load_wl(f);
++	if (ret) {
++		dev_err(f->dev, "invalid erase counts: the original FTL would rebuild the tables\n");
++		if (!force)
++			return ret;
++		f->tables_ok = false;
++	}
++
++	ret = ftl_load_xmap(f);
++	if (ret) {
++		unsigned int n = ftl_xchg_active(f);
++
++		/* orig: ExchBlkRecovery, which copies and writes: impossible here */
++		if (n) {
++			dev_err(f->dev, "maps of %u active exchange blocks unreadable\n", n);
++			if (!force)
++				return ret;
++			f->tables_ok = false;
++		}
++		memset(f->xmap, 0xff, 0x8000);
++	}
++	if (debug) {
++		unsigned int k, i, m;
++
++		dev_info(f->dev, "exchange map: %s\n", ret ? "not read" : "read");
++		for (k = 0; k < NXCHG; k++) {
++			const u8 *e = &f->ftl[FI_XCHG + k * FI_XCHG_SIZE];
++
++			if (!e[XE_ACTIVE])
++				continue;
++			for (i = 0, m = 0; i < 0x100; i++)
++				m += le16_to_cpu(((__le16 *)f->xmap)[k * 0x100 + i]) != 0xffff;
++			dev_info(f->dev, "exchange %u: logical block %u, new %u (cur 0x%x end 0x%x), old 0x%x, out of order %u, entries %u\n",
++				 k, get_unaligned_le16(e + XE_LBLK), (get_unaligned_le32(e + XE_END) - spb(f)) / spb(f),
++				 get_unaligned_le32(e + XE_CUR), get_unaligned_le32(e + XE_END),
++				 get_unaligned_le32(e + XE_OLD), e[XE_REMAP], m);
++		}
++	}
++
++	ret = ftl_load_cache(f);
++	if (ret) {
++		/* orig: FtlCacheRecovery */
++		dev_err(f->dev, "write cache unreadable from the saved positions\n");
++		if (!force)
++			return ret;
++		for (k = 0; k < NCACHE; k++) {
++			f->cache[k].valid = false;
++			f->cache[k].bitmap = 0;
++		}
++		f->tables_ok = false;
++	}
++	sf16(f, FI_CLEAN, 1);		/* orig: PwrOnLoadRemapTbl, after the exchange maps */
++	return 0;
++}
++
++/* orig: GetRemapBlk */
++static u16 ftl_remap_blk(struct rkftl *f, u32 lblk)
++{
++	if (lblk >= f16(f, FI_LOGBLK))
++		return 0;
++	return le16_to_cpu(((__le16 *)f->map)[lblk]);
++}
++
++/* orig: GetRemap(lba, 1): physical sector of logical sector lba */
++static int ftl_remap(struct rkftl *f, u32 lba, u32 *phys)
++{
++	u32 b = spb(f), p = spp(f), off = lba % b, addr, k;
++	u16 pb = ftl_remap_blk(f, lba / b);
++
++	if (!pb) {			/* never written (after a rebuild): as if erased */
++		dbg(f, "logical block %u without a physical block: 0xff\n", lba / b);
++		return -ENODATA;
++	}
++	addr = pb * b + off;
++	if (off == 0)
++		dbg(f, "remap: logical block %u -> physical %u\n", lba / b, pb);
++	for (k = 0; k < NXCHG; k++) {
++		const u8 *e = &f->ftl[FI_XCHG + k * FI_XCHG_SIZE];
++		u16 m;
++
++		if (!e[XE_ACTIVE] || (get_unaligned_le32(e + XE_END) - b) / b != addr / b)
++			continue;
++		/* 0x200 bytes per entry: with more than 256 pages per block the original runs
++		 * into the next entry, here the same but inside the buffer */
++		m = le16_to_cpu(((__le16 *)f->xmap)[(k * 0x100 + off / p) & 0x3fff]);
++		if (m == 0xffff)
++			*phys = off + get_unaligned_le32(e + XE_OLD);
++		else
++			*phys = pb * b + p * m + off % p;
++		return 0;
++	}
++	*phys = addr;
++	return 0;
++}
++
++/* orig: FtlRead(0, lba, n, buf) */
++static int ftl_read(struct rkftl *f, u32 lba, u32 n, u8 *buf)
++{
++	u32 p = spp(f);
++	int err = 0;
++
++	if ((u64)lba + n > (u64)f16(f, FI_LOGBLK) * spb(f))
++		return -EINVAL;
++	while (n) {
++		u32 off = lba % p, cnt = min(p - off, n), phys, page = lba - off, i;
++		int k, ret;
++
++		ret = ftl_remap(f, lba, &phys);
++		if (!ret)
++			ret = flash_read(f, phys, cnt, buf, NULL);
++		if (ret == -ENODATA) {
++			memset(buf, 0xff, cnt * 512);
++			ret = 0;
++		}
++		if (ret)
++			err = ret;
++		for (k = 0; k < NCACHE; k++) {
++			struct rkftl_cache *c = &f->cache[k];
++
++			if (!c->valid || c->lba != page)
++				continue;
++			for (i = 0; i < cnt; i++)
++				if (c->bitmap & BIT(off + i))
++					memcpy(buf + i * 512, c->data + (off + i) * 512, 512);
++			break;
++		}
++		lba += cnt;
++		buf += cnt * 512;
++		n -= cnt;
++	}
++	return err;
++}
++
++/* ------------------------------------------------------------------------------------------ */
++/* writing (only with write=1)                                                                */
++/*                                                                                            */
++/* Port of the original functions that write, with the same layout on the flash: exchange      */
++/* blocks, write cache in the ring of 16 blocks, queue of the free blocks sorted by erase     */
++/* count, map pages, exchange maps, erase counts and snapshot. Policies that do not change     */
++/* the format are simplified (choice of the cache page to flush); active wear leveling         */
++/* (WLReplace) and refresh (FlashRefreshHook) are missing.                                     */
++/*                                                                                            */
++/* Errors: at the first program or erase error (or inconsistent tables) writing stops and      */
++/* the tables are not saved. The flash keeps the mark "FTL open", and at the next start        */
++/* this driver (or Android) rebuilds the tables from the tags (GetRemapTbl), as after a        */
++/* power cut. Moving a block that went bad (FlashProgError, SetBadBlkTbl) is not               */
++/* implemented.                                                                               */
++
++static inline u16 ec_get(struct rkftl *f, u32 b)
++{
++	return b < f16(f, FI_EC_N) && 2 * b + 2 <= f->ec_size ? get_unaligned_le16(f->ec + 2 * b) : 0;
++}
++
++static inline void ec_set(struct rkftl *f, u32 b, u16 v)
++{
++	if (b < f16(f, FI_EC_N) && 2 * b + 2 <= f->ec_size)
++		put_unaligned_le16(v, f->ec + 2 * b);
++}
++
++static inline void tags_init(u16 *t)
++{
++	memset(t, 0xff, MAX_SPP * sizeof(*t));
++}
++
++static int ftl_fail(struct rkftl *f, int err, const char *what, u32 v)
++{
++	if (!f->wr_failed)
++		dev_err(f->dev, "%s 0x%x: error %d. Writing stopped, tables not saved: they will be rebuilt at the next start\n",
++			what, v, err);
++	f->wr_failed = true;
++	return err ? err : -EIO;
++}
++
++/* orig: GetRemapBlk(lblk, pb) with pb != 0: update the map and mark the page to be saved */
++static void ftl_set_map(struct rkftl *f, u32 lblk, u16 pb)
++{
++	if (lblk >= f16(f, FI_LOGBLK) || !pb || pb >= f16(f, FI_PHYSBLK))
++		return;
++	((__le16 *)f->map)[lblk] = cpu_to_le16(pb);
++	set_bit(lblk >> 9, f->map_dirty);
++}
++
++/* -------- controller: program and erase -------- */
++
++static u8 nfc_status(struct rkftl *f, unsigned int cs)		/* orig: FlashReadStatus */
++{
++	nfc_cs(f, cs);
++	nfc_cmd(f, cs, 0x70);
++	ndelay(500);
++	return nfc_rd(f, NFC_BANK(cs) + BANK_DATA) & 0xff;
++}
++
++/*
++ * orig: FlashProgEnhanced + FlashProgCmd + FlashBufCopy: one physical page. The original uses
++ * two-plane programming (80-11, 81-10); here each plane has its own 80-10 with the same row used
++ * for reading: same layout, same order of the pages in the blocks.
++ * -EAGAIN: transfer stuck before the confirmation (10h), the NAND programmed nothing.
++ */
++static int nfc_prog_page_once(struct rkftl *f, u32 sec, const u8 *data, const u16 *tags)
++{
++	unsigned int steps = g8(f, GI_SPP_PHYS) / 2, i;
++	u32 in_chip, row;
++	int cs, ret;
++
++	cs = nfc_chip(f, sec, &in_chip);
++	if (cs < 0)
++		return -ERANGE;
++	ret = nfc_wait_ready(f);
++	if (ret)
++		return ret;
++	nfc_cs(f, cs);
++	nfc_wp(f, true);
++	row = nfc_row(f, sec, in_chip);
++	nfc_cmd(f, cs, 0x80);
++	nfc_addr(f, cs, 0);
++	nfc_addr(f, cs, 0);
++	nfc_addr(f, cs, row & 0xff);
++	nfc_addr(f, cs, (row >> 8) & 0xff);
++	if (g8(f, GI_ROW3))
++		nfc_addr(f, cs, (row >> 16) & 0xff);
++	nfc_randomizer(f, row);
++	if (nfc_rd(f, NFC_MTRANS_CFG) & 4)
++		nfc_wr(f, NFC_MTRANS_CFG, nfc_rd(f, NFC_MTRANS_CFG) & ~4u);
++	for (i = 0; i < steps; i++) {
++		unsigned int bank = i & 1;
++		void __iomem *sram = f->regs + NFC_SRAM + bank * 0x400;
++
++		/* the bank is free: the transfer in progress uses the other one */
++		if (data)
++			memcpy_toio(sram, data + i * 1024, 1024);
++		else
++			memset_io(sram, 0xff, 1024);
++		nfc_wr(f, NFC_SPARE + bank * 0x30,
++		       tags ? tags[2 * i] | (u32)tags[2 * i + 1] << 16 : 0xffffffff);
++		if (i) {
++			ret = nfc_xfer_wait(f);
++			if (!ret && test_stall && i == steps / 2 && ++f->stall_cnt >= test_stall) {
++				f->stall_cnt = 0;
++				ret = -ETIMEDOUT;
++			}
++			if (ret)
++				goto stall;
++		}
++		nfc_xfer_start(f, cs, bank, true);
++	}
++	ret = nfc_xfer_wait(f);
++	if (ret)
++		goto stall;
++	nfc_cmd(f, cs, 0x10);
++	ret = nfc_wait_ready(f);
++	if (ret)
++		goto out;
++	if (nfc_status(f, cs) & 1)
++		ret = -EIO;
++out:
++	nfc_wp(f, false);
++	nfc_deselect(f);
++	return ret;
++stall:
++	ret = -EAGAIN;
++	goto out;
++}
++
++/*
++ * The same stall seen while reading (nfc_read_page_retry) also happens while writing: it once
++ * stopped the installation of Alpine. Without the confirmation 10h the page is still erased and a
++ * new 80h starts again with the data register: try again, then read back and compare.
++ */
++static int nfc_prog_page(struct rkftl *f, u32 sec, const u8 *data, const u16 *tags)
++{
++	unsigned int spp = g8(f, GI_SPP_PHYS), n, i;
++	int ret = nfc_prog_page_once(f, sec, data, tags);
++	u16 t[MAX_SPP_PHYS];
++	u8 *v;
++
++	if (ret != -EAGAIN)
++		return ret;
++	for (n = 0; ret == -EAGAIN && n < 5; n++) {
++		f->n_stall_wr++;
++		usleep_range(1000, 2000);
++		ret = nfc_prog_page_once(f, sec, data, tags);
++	}
++	if (!ret) {
++		v = kmalloc(spp * 512, GFP_NOIO);
++		if (!v)
++			return -ENOMEM;
++		ret = nfc_read_page_retry(f, sec, v, t);
++		if (ret >= 0) {
++			ret = data ? memcmp(v, data, spp * 512) : !!memchr_inv(v, 0xff, spp * 512);
++			for (i = 0; !ret && i < spp; i++)
++				ret = t[i] != (tags ? tags[i] : 0xffff);
++			ret = ret ? -EIO : 0;
++		}
++		kfree(v);
++	}
++	dev_warn_ratelimited(f->dev, "write 0x%x done after %u stalls: %d\n", sec, n, ret);
++	return ret == -EAGAIN ? -ETIMEDOUT : ret;
++}
++
++static int nfc_erase_row(struct rkftl *f, unsigned int cs, u32 row)	/* orig: FlashBlockEraseCmd */
++{
++	int ret = nfc_wait_ready(f);
++
++	if (ret)
++		return ret;
++	nfc_cs(f, cs);
++	nfc_wp(f, true);
++	nfc_cmd(f, cs, 0x60);
++	nfc_addr(f, cs, row & 0xff);
++	nfc_addr(f, cs, (row >> 8) & 0xff);
++	if (g8(f, GI_ROW3))
++		nfc_addr(f, cs, (row >> 16) & 0xff);
++	nfc_cmd(f, cs, 0xd0);
++	ret = nfc_wait_ready(f);
++	if (!ret && (nfc_status(f, cs) & 1))
++		ret = -EIO;
++	nfc_wp(f, false);
++	nfc_deselect(f);
++	return ret;
++}
++
++/* orig: FlashSysProtChk. true = forbidden */
++static bool flash_protected(struct rkftl *f, u32 sec)
++{
++	/* the FTL never writes the IDBlock area */
++	if (sec < g32(f, GI_SPB) * g8(f, GI_DIES) * g16(f, GI_SYSBLK))
++		return true;
++	if (f->wr_magic)
++		return false;
++	if (g16(f, GI_SYSBLK) < 3)
++		return true;
++	return sec <= f->sys_prot_addr;
++}
++
++/*
++ * orig: FlashBlockErase. The FTL block starting at "sec" is made of several physical blocks (two
++ * planes, possibly several dies): they are derived from the rows of all its pages.
++ */
++static int flash_erase(struct rkftl *f, u32 sec)
++{
++	u32 sp = g8(f, GI_SPP_PHYS), n = spb(f) / sp, mask = pow2_up(g32(f, GI_PPB)) - 1, i;
++	struct { int cs; u32 row; } blk[16];
++	unsigned int nb = 0, k;
++	int ret;
++
++	/* second barrier: without an accepted write=1 no path gets here */
++	if (WARN_ON_ONCE(!f->wr_enabled))
++		return -EROFS;
++	if (flash_protected(f, sec))
++		return -EPERM;
++	for (i = 0; i < n; i++) {
++		u32 s = sec + i * sp, in_chip, row;
++		int cs = nfc_chip(f, s, &in_chip);
++
++		if (cs < 0)
++			return -ERANGE;
++		row = nfc_row(f, s, in_chip) & ~mask;
++		for (k = 0; k < nb; k++)
++			if (blk[k].cs == cs && blk[k].row == row)
++				break;
++		if (k < nb)
++			continue;
++		if (nb == ARRAY_SIZE(blk))
++			return -EINVAL;
++		blk[nb].cs = cs;
++		blk[nb++].row = row;
++	}
++	f->pagebuf_addr = ~0u;
++	for (k = 0; k < nb; k++) {
++		dbg(f, "erase cs %d row 0x%x (FTL sector 0x%x)\n", blk[k].cs, blk[k].row, sec);
++		ret = nfc_erase_row(f, blk[k].cs, blk[k].row);
++		if (ret)
++			return ret;
++	}
++	f->n_erase++;
++	return 0;
++}
++
++/* orig: FlashProgEnhanced: one FTL page (spp sectors, tags: one u16 per sector) */
++static int flash_prog(struct rkftl *f, u32 sec, const u8 *data, const u16 *tags)
++{
++	u32 sp = g8(f, GI_SPP_PHYS), p = spp(f), i;
++	int ret;
++
++	if (WARN_ON_ONCE(!f->wr_enabled))
++		return -EROFS;
++	if (flash_protected(f, sec))
++		return -EPERM;
++	if (sec % p)
++		return -EINVAL;
++	f->pagebuf_addr = ~0u;
++	for (i = 0; i < p; i += sp) {
++		ret = nfc_prog_page(f, sec + i, data ? data + i * 512 : NULL, tags ? tags + i : NULL);
++		if (ret)
++			return ret;
++	}
++	f->n_prog++;
++	return 0;
++}
++
++/*
++ * orig: Ftl2FlashProg. At the first page of a block it erases the block, counts the erase and puts
++ * in the tags the erase count (tag 7) and, for data, the block (tag 4).
++ */
++static int ftl_prog(struct rkftl *f, u32 sec, const u8 *data, u16 *tags)
++{
++	u32 b = spb(f);
++	int ret;
++
++	if (f->wr_failed)
++		return -EIO;
++	if (sec % b == 0) {
++		u16 blk = sec / b, ec = 0;
++
++		sf32(f, FI_EC_SUM, f32(f, FI_EC_SUM) + 1);
++		if (blk < f16(f, FI_EC_N)) {
++			ec = ec_get(f, blk) + 1;
++			ec_set(f, blk, ec);
++		}
++		ret = flash_erase(f, sec);
++		if (ret)
++			return ftl_fail(f, ret, "erase of block", blk);
++		if (f16(f, FI_EC_MAX) < ec)
++			sf16(f, FI_EC_MAX, ec);
++		if (tags && tags[0] != TAG_BBT) {
++			tags[7] = ec;
++			if (tags[0] == TAG_DATA)
++				tags[4] = blk;
++		}
++	}
++	ret = flash_prog(f, sec, data, tags);
++	if (ret)
++		return ftl_fail(f, ret, "programming of physical sector", sec);
++	f->n_wsec += spp(f);
++	return 0;
++}
++
++/* -------- queue of the free blocks (orig: QueueIn, QueueOut, QueueFreeOut, QueueRestOut) -------- */
++
++static inline u16 q_get(struct rkftl *f, u32 i)
++{
++	return f16(f, FI_Q_ARR + 2 * (i & (Q_SIZE - 1)));
++}
++
++static inline void q_set(struct rkftl *f, u32 i, u16 v)
++{
++	sf16(f, FI_Q_ARR + 2 * (i & (Q_SIZE - 1)), v);
++}
++
++static void queue_in(struct rkftl *f, u16 b)
++{
++	u16 ec = ec_get(f, b), cnt = f16(f, FI_Q_CNT), head = f16(f, FI_Q_HEAD), carry, x;
++	u32 i, pos = 0;
++
++	if (b <= f->sys_prot_blk) {
++		dbg(f, "QueueIn %u in the system area: ignored\n", b);
++		return;
++	}
++	if (cnt >= Q_SIZE || !b)
++		return;
++	for (i = 0; i < cnt; i++) {
++		x = q_get(f, head + i);
++		if (x >= f16(f, FI_EC_N) || ec_get(f, x) <= ec)
++			pos = i + 1;
++		if (x == b)
++			return;			/* already in the queue */
++	}
++	carry = b;
++	for (i = pos; i < cnt; i++) {
++		x = q_get(f, head + i);
++		q_set(f, head + i, carry);
++		carry = x;
++	}
++	sf16(f, FI_Q_CNT, cnt + 1);
++	q_set(f, f16(f, FI_Q_TAIL), carry);
++	sf16(f, FI_Q_TAIL, (f16(f, FI_Q_TAIL) + 1) & (Q_SIZE - 1));
++	if ((int)ec >= (int)f16(f, FI_WL_THR) - 4)
++		sf16(f, FI_Q_REST, f16(f, FI_Q_REST) + 1);
++	dbg(f, "QueueIn %u (erases %u, in queue %u)\n", b, ec, cnt + 1);
++}
++
++static u16 queue_free_out(struct rkftl *f)
++{
++	u16 cnt = f16(f, FI_Q_CNT), rest = f16(f, FI_Q_REST), head = f16(f, FI_Q_HEAD);
++	u16 n = cnt - rest, b;
++	u32 k, i, mode = f32(f, FI_QMODE);
++
++	if (!cnt)
++		return 0;
++	k = mode == 2 ? n >> 1 : mode == 1 ? n >> 2 : 0;
++	b = q_get(f, head + k);
++	for (i = 0; i < k; i++)
++		q_set(f, head + k - i, q_get(f, head + k - i - 1));
++	sf16(f, FI_Q_CNT, cnt - 1);
++	if (!n)
++		sf16(f, FI_Q_REST, rest - 1);
++	sf16(f, FI_Q_HEAD, (head + 1) & (Q_SIZE - 1));
++	return b;
++}
++
++static u16 queue_rest_out(struct rkftl *f)
++{
++	u16 cnt = f16(f, FI_Q_CNT), rest = f16(f, FI_Q_REST), head = f16(f, FI_Q_HEAD);
++	u16 idx = cnt - rest, b = q_get(f, head + idx);
++	int i;
++
++	if (rest && ec_get(f, b) < f16(f, FI_WL_THR)) {
++		for (i = 0; i < (int)rest - 1; i++)
++			q_set(f, head + idx + i, q_get(f, head + idx + i + 1));
++		sf16(f, FI_Q_CNT, cnt - 1);
++		sf16(f, FI_Q_REST, rest - 1);
++		sf16(f, FI_Q_TAIL, (f16(f, FI_Q_TAIL) - 1) & (Q_SIZE - 1));
++		return b;
++	}
++	return queue_free_out(f);
++}
++
++static u16 queue_out(struct rkftl *f)
++{
++	u16 b;
++
++	if (f16(f, FI_WL_ON) != 1)
++		return queue_rest_out(f);
++	if ((u16)(f16(f, FI_Q_CNT) - f16(f, FI_Q_REST)) < 0x10 && f->ftl[FI_INIT] == 1) {
++		b = f32(f, FI_QMODE) == 2 ? queue_rest_out(f) : queue_free_out(f);
++		if (f16(f, FI_WL_THR) <= f16(f, FI_EC_MAX) && f16(f, FI_EC_MIN) < ec_get(f, b))
++			sf16(f, FI_WL_TRIG, 1);
++	} else {
++		b = queue_free_out(f);
++	}
++	sf32(f, FI_QMODE, 1);
++	return b;
++}
++
++/* block used by data or tables? (safety check, not in the original) */
++static bool blk_in_use(struct rkftl *f, u16 b)
++{
++	u32 bk = spb(f), l, k;
++
++	if (b < f16(f, FI_SYSBLK) || b >= f16(f, FI_PHYSBLK) || b <= f->sys_prot_blk ||
++	    b == f->remap_blk || b == f->bbt_blk[0] || b == f->bbt_blk[1])
++		return true;
++	for (l = 0; l < f16(f, FI_LOGBLK); l++)
++		if (ftl_remap_blk(f, l) == b)
++			return true;
++	for (k = 0; k < NXCHG; k++) {
++		if (!f->ftl[xe(k, XE_ACTIVE)])
++			continue;
++		if ((f32(f, xe(k, XE_END)) - bk) / bk == b || f32(f, xe(k, XE_OLD)) / bk == b)
++			return true;
++	}
++	return false;
++}
++
++/* orig: QueueOut, checking that the block is really free */
++static int queue_get(struct rkftl *f, u16 *out)
++{
++	u16 b = queue_out(f);
++
++	if (!b)
++		return ftl_fail(f, -ENOSPC, "queue of the free blocks empty, block", 0);
++	if (blk_in_use(f, b))
++		return ftl_fail(f, -EUCLEAN, "the free queue contains a block in use:", b);
++	dbg(f, "QueueOut %u (erases %u, %u left)\n", b, ec_get(f, b), f16(f, FI_Q_CNT));
++	*out = b;
++	return 0;
++}
++
++/* orig: WLWriteCntRec */
++static void wl_write_cnt(struct rkftl *f, u32 cnt)
++{
++	u32 n = f16(f, FI_WL_NBLK), c = f32(f, FI_WR_CNT) + 1, avg;
++
++	sf32(f, FI_QMODE, 1);
++	sf32(f, FI_WR_CNT, c);
++	if (!n)
++		return;
++	avg = c / n;
++	sf32(f, FI_WR_AVG, avg);
++	if (cnt > avg + (avg >> 2))
++		sf32(f, FI_QMODE, 0);
++	if (cnt < avg - (avg >> 2))
++		sf32(f, FI_QMODE, 2);
++}
++
++/* -------- copies and exchange blocks -------- */
++
++/*
++ * orig: GetRemap(lba, 0): sector in the mapped block. A logical block without a physical block gets
++ * one, with the first and the last page marked as data (like the original).
++ */
++static int ftl_remap_w(struct rkftl *f, u32 lba, u32 *phys)
++{
++	u32 b = spb(f), p = spp(f), l = lba / b;
++	u16 pb = ftl_remap_blk(f, l), t[MAX_SPP];
++	int ret;
++
++	if (!pb) {
++		if (l >= f16(f, FI_LOGBLK))
++			return -EINVAL;
++		ret = queue_get(f, &pb);
++		if (ret)
++			return ret;
++		dev_warn(f->dev, "logical block %u without a physical block: %u assigned\n", l, pb);
++		ftl_set_map(f, l, pb);
++		tags_init(t);
++		t[0] = TAG_DATA;
++		t[1] = 1;
++		t[2] = l;
++		t[3] = pb;
++		t[4] = pb;
++		t[5] = t[6] = t[7] = 0;
++		ret = ftl_prog(f, pb * b, NULL, t);
++		if (!ret)
++			ret = ftl_prog(f, pb * b + b - p, NULL, t);
++		if (ret)
++			return ret;
++	}
++	*phys = pb * b + lba % b;
++	return 0;
++}
++
++/*
++ * orig: FlashCopyProg. Copies n sectors (whole pages). If the source block contains data, all the
++ * pages get the tags of the first source page, with counter +1, source and destination blocks and
++ * page 0xffff; otherwise their own tags. ctags replaces both.
++ */
++static int ftl_copy(struct rkftl *f, u32 src, u32 dst, u32 n, const u16 *ctags)
++{
++	u32 b = spb(f), p = spp(f), off;
++	u16 T[MAX_SPP], own[MAX_SPP], ct[MAX_SPP];
++	bool data;
++	int ret;
++
++	if (!n || n > b)
++		return 0;
++	n -= n % p;
++	tags_init(T);
++	flash_read(f, src - src % b, 8, NULL, T);
++	data = T[0] == TAG_DATA;
++	if (data) {
++		T[1]++;
++		if (!T[1])
++			T[0] = TAG_DATA | ((T[0] + 1) & 0xff);
++		T[3] = src / b;
++		T[4] = dst / b;
++		T[6] = 0xffff;
++	}
++	if (ctags)
++		memcpy(ct, ctags, sizeof(ct));
++	for (off = 0; off < n; off += p) {
++		tags_init(own);
++		if (flash_read(f, src + off, p, f->cbuf, own))
++			dev_err_ratelimited(f->dev, "copy: page 0x%x unreadable, copied as read\n",
++					    src + off);
++		ret = ftl_prog(f, dst + off, f->cbuf, ctags ? ct : data ? T : own);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
++/* orig: ExchPageRemapAdd */
++static void xchg_remap_add(struct rkftl *f, unsigned int k, u32 phys, u32 cur)
++{
++	u32 b = spb(f), p = spp(f), i = (phys % b) / p, v = (cur % b) / p;
++
++	xm_set(f, k, i, v);
++	if (i != v)
++		f->ftl[xe(k, XE_REMAP)] = 1;
++}
++
++/* orig: ExchLostPwrHandle: log (tag 0xf500) of the closing of an exchange block */
++static int xchg_lostpwr(struct rkftl *f, unsigned int k, u16 third, bool start)
++{
++	u32 b = spb(f), p = spp(f), seq, len;
++	u16 t[MAX_SPP], nb;
++	int ret;
++
++	if (f16(f, FI_LP_BLK) == 0xffff) {
++		ret = queue_get(f, &nb);
++		if (ret)
++			return ret;
++		sf32(f, FI_LP_SEQ, 0);
++		sf16(f, FI_LP_POS, 0);
++		sf16(f, FI_LP_BLK, nb);
++	}
++	if (b < p + f16(f, FI_LP_POS)) {
++		queue_in(f, f16(f, FI_LP_BLK));
++		ret = queue_get(f, &nb);
++		if (ret)
++			return ret;
++		sf16(f, FI_LP_POS, 0);
++		sf32(f, FI_LP_SEQ, f32(f, FI_LP_SEQ) + 1);
++		sf16(f, FI_LP_BLK, nb);
++	}
++	seq = f32(f, FI_LP_SEQ);
++	tags_init(t);
++	t[0] = TAG_XLOG | ((seq >> 16) & 0xff);
++	t[1] = seq;
++	if (start) {
++		t[2] = (f32(f, xe(k, XE_END)) - b) / b;
++		t[3] = f32(f, xe(k, XE_OLD)) / b;
++		t[4] = third;
++		t[5] = f16(f, xe(k, XE_LBLK));
++		t[6] = f32(f, xe(k, XE_CNT));
++	} else {
++		t[2] = t[3] = t[4] = t[5] = t[6] = 0;
++	}
++	t[7] = 0;
++	/* data: the page map of the entry (the original writes one page starting there) */
++	len = min_t(u32, p * 512, 0x8000 - k * 0x200);
++	memset(f->pbuf, 0xff, p * 512);
++	memcpy(f->pbuf, (u8 *)f->xmap + k * 0x200, len);
++	ret = ftl_prog(f, f16(f, FI_LP_BLK) * b + f16(f, FI_LP_POS), f->pbuf, t);
++	if (ret)
++		return ret;
++	sf16(f, FI_LP_POS, f16(f, FI_LP_POS) + p);
++	return 0;
++}
++
++/*
++ * orig: ExchPageRemapClose. If the pages were written out of order, copies them in order to a
++ * third block (from the old block or from the exchange one) and frees the other two.
++ */
++static int xchg_remap_close(struct rkftl *f, unsigned int k, u16 third, bool *done)
++{
++	u32 b = spb(f), p = spp(f), np = b / p, nbase, i, j, run, src;
++	u16 T[MAX_SPP];
++	int ret;
++
++	*done = false;
++	if (f->ftl[xe(k, XE_REMAP)]) {
++		nbase = f32(f, xe(k, XE_END)) - b;
++		if (!third) {
++			ret = queue_get(f, &third);
++			if (ret)
++				return ret;
++		}
++		ret = xchg_lostpwr(f, k, third, true);
++		if (ret)
++			return ret;
++		for (i = 0; i < np; i += run) {
++			u16 m = xm_get(f, k, i);
++
++			if (m == 0xffff) {
++				for (run = 1, j = i + 1; j < np && xm_get(f, k, j) == 0xffff; j++)
++					run++;
++				src = p * i + f32(f, xe(k, XE_OLD));
++				if (i == 0) {
++					tags_init(T);
++					flash_read(f, src, 8, NULL, T);
++					T[1] += 2;
++					if (T[1] == 1)
++						T[0] = TAG_DATA | ((T[0] + 1) & 0xff);
++					T[2] = f16(f, xe(k, XE_LBLK));	/* also from a block without tags */
++					T[3] = src / b;
++					T[4] = third;
++					T[6] = 0xffff;
++					run--;
++					ret = ftl_copy(f, src, third * b, p, T);
++					if (ret)
++						return ret;
++					src += p;
++					i = 1;
++				}
++			} else {
++				for (run = 1, j = i; j + 1 < np && xm_get(f, k, j) + 1 == xm_get(f, k, j + 1); j++)
++					run++;
++				src = p * m + nbase;
++			}
++			ret = ftl_copy(f, src, p * i + b * third, p * run, NULL);
++			if (ret)
++				return ret;
++		}
++		f->ftl[xe(k, XE_REMAP)] = 0;
++		*done = true;
++		ftl_set_map(f, f16(f, xe(k, XE_LBLK)), third);
++		ret = xchg_lostpwr(f, k, 0, false);
++		if (ret)
++			return ret;
++		queue_in(f, f32(f, xe(k, XE_OLD)) / b);
++		queue_in(f, nbase / b);
++		dbg(f, "logical block %u merged in block %u\n", f16(f, xe(k, XE_LBLK)), third);
++	}
++	for (i = 0; i < np && i < 0x100; i++)
++		xm_set(f, k, i, 0xffff);
++	return 0;
++}
++
++/* orig: ExchBlkClose: complete the new block with the pages left in the old one */
++static int xchg_close(struct rkftl *f, unsigned int k)
++{
++	u32 b = spb(f), cur;
++	bool done;
++	int ret;
++
++	if (!f->ftl[xe(k, XE_ACTIVE)])
++		return 0;
++	ret = xchg_remap_close(f, k, 0, &done);
++	if (ret)
++		return ret;
++	if (!done) {
++		cur = f32(f, xe(k, XE_CUR));
++		ret = ftl_copy(f, cur % b + f32(f, xe(k, XE_OLD)), cur,
++			       (f32(f, xe(k, XE_END)) - cur) & 0xffff, NULL);
++		if (ret)
++			return ret;
++		queue_in(f, f32(f, xe(k, XE_OLD)) / b);
++	}
++	f->ftl[xe(k, XE_ACTIVE)] = 0;
++	return 0;
++}
++
++/* orig: ExchBlkWriteMatch: exchange entry for the logical page lba (created if needed) */
++static int xchg_write_match(struct rkftl *f, u32 lba, unsigned int *out)
++{
++	u32 b = spb(f), phys, cnt, k, j;
++	u16 t[MAX_SPP], nb;
++	int ret;
++
++	ret = ftl_remap_w(f, lba, &phys);
++	if (ret)
++		return ret;
++	for (k = 0; k < NXCHG; k++) {
++		if (f->ftl[xe(k, XE_ACTIVE)] && f32(f, xe(k, XE_CUR)) / b == phys / b) {
++			xchg_remap_add(f, k, phys, f32(f, xe(k, XE_CUR)));
++			goto age;
++		}
++	}
++	for (k = 0; k < NXCHG && f->ftl[xe(k, XE_ACTIVE)]; k++)
++		;
++	if (k == NXCHG) {
++		/* all in use: close the least recently used one (age 0) */
++		u32 best = 0;
++
++		for (j = 1; j < NXCHG; j++)
++			if (f->ftl[xe(j, XE_AGE)] < f->ftl[xe(best, XE_AGE)])
++				best = j;
++		k = best;
++		ret = xchg_close(f, k);
++		if (ret)
++			return ret;
++	}
++	tags_init(t);
++	flash_read(f, phys - phys % b, 2, NULL, t);
++	cnt = t[1] + 1 + ((u32)(t[0] & 0xff) << 16);
++	sf32(f, xe(k, XE_CNT), cnt);
++	wl_write_cnt(f, cnt);
++	ret = queue_get(f, &nb);
++	if (ret)
++		return ret;
++	ftl_set_map(f, lba / b, nb);
++	f->ftl[xe(k, XE_ACTIVE)] = 1;
++	sf16(f, xe(k, XE_LBLK), lba / b);
++	sf32(f, xe(k, XE_END), b * nb + b);
++	sf32(f, xe(k, XE_CUR), b * nb);
++	sf32(f, xe(k, XE_OLD), phys - phys % b);
++	xchg_remap_add(f, k, phys % b, 0);
++	dbg(f, "exchange %u: logical block %u, old %u, new %u\n", k, lba / b,
++	    (phys - phys % b) / b, nb);
++age:
++	for (j = 0; j < NXCHG; j++)
++		if (f->ftl[xe(k, XE_AGE)] < f->ftl[xe(j, XE_AGE)])
++			f->ftl[xe(j, XE_AGE)]--;
++	f->ftl[xe(k, XE_AGE)] = 0x1f;
++	*out = k;
++	return 0;
++}
++
++/* orig: FtlWritePage: n whole logical pages from lba */
++static int ftl_write_page(struct rkftl *f, u32 lba, const u8 *buf, unsigned int n)
++{
++	u32 b = spb(f), p = spp(f);
++
++	while (n--) {
++		u16 t[MAX_SPP];
++		unsigned int k;
++		u32 cur, cnt;
++		int ret;
++
++		ret = xchg_write_match(f, lba, &k);
++		if (ret)
++			return ret;
++		cur = f32(f, xe(k, XE_CUR));
++		cnt = f32(f, xe(k, XE_CNT));
++		tags_init(t);
++		t[0] = TAG_DATA | ((cnt >> 16) & 0xff);
++		t[1] = cnt;
++		t[2] = lba / b;
++		t[3] = f32(f, xe(k, XE_OLD)) / b;
++		t[4] = cur / b;
++		t[5] = 0;
++		t[6] = (lba % b) / p;
++		t[7] = 0;
++		ret = ftl_prog(f, cur, buf, t);
++		if (ret)
++			return ret;
++		cur += p;
++		sf32(f, xe(k, XE_CUR), cur);
++		if (cur == f32(f, xe(k, XE_END)) ||
++		    (cur + p == f32(f, xe(k, XE_END)) && f->ftl[xe(k, XE_REMAP)])) {
++			ret = xchg_close(f, k);
++			if (ret)
++				return ret;
++		}
++		lba += p;
++		buf += p * 512;
++	}
++	return 0;
++}
++
++/* -------- write cache (orig: FtlCacheWrite, FtlCacheInvalid, FtlCacheFree) -------- */
++
++static int cache_write(struct rkftl *f, struct rkftl_cache *c)
++{
++	u32 b = spb(f), p = spp(f), idx, seq;
++	u16 t[MAX_SPP], blk;
++	int ret, k, i;
++
++	if (!c->valid)
++		return 0;
++	sf32(f, FI_QMODE, 0);
++	if (f32(f, FI_CR_IDX) == ~0u && f32(f, FI_CR_POS) == ~0u) {
++		sf32(f, FI_CR_POS, 0);
++		sf32(f, FI_CR_IDX, 0);
++		goto newblk;
++	}
++	if (f32(f, FI_CR_POS) < b)
++		goto write;
++	/* block of the ring full */
++	idx = f32(f, FI_CR_IDX);
++	sf32(f, FI_CR_POS, 0);
++	sf32(f, FI_CR_SEQ, f32(f, FI_CR_SEQ) + 1);
++	if (idx == 0xf) {
++		u16 r0 = f16(f, FI_CR_BLK);
++
++		for (k = 0; k < NCACHE; k++)
++			if (f->cache[k].valid && f->cache[k].blk == r0)
++				break;
++		if (r0 && k == NCACHE) {	/* the oldest block is no longer needed */
++			queue_in(f, r0);
++			for (i = 0; i < 15; i++)
++				sf16(f, FI_CR_BLK + 2 * i, f16(f, FI_CR_BLK + 2 * (i + 1)));
++			idx = 14;
++		}
++	}
++	idx = (idx + 1) & 0xf;
++	sf32(f, FI_CR_IDX, idx);
++	if (!idx) {
++		/*
++		 * ring exhausted: rewrite the valid pages in new blocks and only then free the 16 old ones (the
++		 * original frees them first: the new block can be one of them, and a power cut during the
++		 * rewrite loses the pages)
++		 */
++		u16 old[16];
++
++		for (i = 0; i < 16; i++) {
++			old[i] = f16(f, FI_CR_BLK + 2 * i);
++			sf16(f, FI_CR_BLK + 2 * i, 0);
++		}
++		ret = queue_get(f, &blk);
++		if (ret)
++			return ret;
++		sf16(f, FI_CR_BLK, blk);
++		for (k = 0; k < NCACHE; k++) {
++			if (!f->cache[k].valid || &f->cache[k] == c)
++				continue;
++			ret = cache_write(f, &f->cache[k]);
++			if (ret)
++				return ret;
++		}
++		ret = cache_write(f, c);	/* the requested one, last: the newest */
++		if (ret)
++			return ret;
++		for (i = 0; i < 16; i++)
++			if (old[i])
++				queue_in(f, old[i]);
++		return 0;
++	}
++newblk:
++	ret = queue_get(f, &blk);
++	if (ret)
++		return ret;
++	sf16(f, FI_CR_BLK + 2 * f32(f, FI_CR_IDX), blk);
++write:
++	blk = f16(f, FI_CR_BLK + 2 * f32(f, FI_CR_IDX));
++	c->blk = blk;
++	c->off = f32(f, FI_CR_POS);
++	seq = f32(f, FI_CR_SEQ);
++	tags_init(t);
++	t[0] = TAG_CACHE | ((seq >> 16) & 0xff);
++	t[1] = seq;
++	t[2] = c->lba;
++	t[3] = c->lba >> 16;
++	t[4] = c->bitmap;
++	t[5] = c->bitmap >> 16;
++	t[6] = 0;
++	ret = ftl_prog(f, b * blk + f32(f, FI_CR_POS), c->data, t);
++	if (ret)
++		return ret;
++	sf32(f, FI_CR_POS, f32(f, FI_CR_POS) + p);
++	return 0;
++}
++
++/* orig: FtlCacheInvalid: superseded cache page (writes the empty page as a mark) */
++static int cache_invalid(struct rkftl *f, struct rkftl_cache *c)
++{
++	int ret;
++
++	if (!c->valid)
++		return 0;
++	c->bitmap = 0;
++	ret = cache_write(f, c);
++	c->valid = false;
++	return ret;
++}
++
++/* orig: FtlCacheFree: move the cache page to its block */
++static int cache_free(struct rkftl *f, struct rkftl_cache *c)
++{
++	int ret;
++
++	if (!c->valid)
++		return 0;
++	if (ftl_read(f, c->lba, spp(f), f->wbuf))
++		dev_err_ratelimited(f->dev, "cache: logical page 0x%x read with errors\n", c->lba);
++	ret = ftl_write_page(f, c->lba, f->wbuf, 1);
++	if (ret)
++		return ret;
++	return cache_invalid(f, c);
++}
++
++/* orig: FtlCacheOpen. If the cache is full the least recently used page is flushed. */
++static int cache_open_w(struct rkftl *f, u32 lba, struct rkftl_cache **out)
++{
++	u32 page = lba - lba % spp(f);
++	struct rkftl_cache *c = NULL;
++	int k, ret;
++
++	for (k = 0; k < NCACHE; k++)
++		if (f->cache[k].valid && f->cache[k].lba == page) {
++			c = &f->cache[k];
++			goto touch;
++		}
++	for (k = 0; k < NCACHE && !c; k++)
++		if (!f->cache[k].valid)
++			c = &f->cache[k];
++	if (!c) {
++		c = &f->cache[0];
++		for (k = 1; k < NCACHE; k++)
++			if (f->cache[k].age < c->age)
++				c = &f->cache[k];
++		ret = cache_free(f, c);
++		if (ret)
++			return ret;
++	}
++	c->valid = true;
++	c->lba = page;
++	c->bitmap = 0;
++touch:
++	ftl_cache_touch(f, c);
++	*out = c;
++	return 0;
++}
++
++/* -------- saving the tables -------- */
++
++static int save_map_page(struct rkftl *f, unsigned int k)
++{
++	u32 b = spb(f), p = spp(f);
++	u16 pos = f16(f, FI_MAP_POS) + p, t[MAX_SPP];
++
++	sf16(f, FI_MAP_POS, pos);
++	sf16(f, FI_MAP_OFF + 2 * k, pos);
++	tags_init(t);
++	t[0] = k;
++	memset(f->pbuf, 0xff, p * 512);
++	memcpy(f->pbuf, (u8 *)f->map + k * 0x400, 0x400);
++	return ftl_prog(f, f16(f, FI_MAP_BLK) * b + pos, f->pbuf, t);
++}
++
++/* orig: SaveRemapBlk. When the block is full, move to a new one and copy all the pages again. */
++static int save_map(struct rkftl *f)
++{
++	u32 b = spb(f), p = spp(f), k, nd = 0;
++	u16 old = f16(f, FI_MAP_BLK), nb;
++	DECLARE_BITMAP(written, MAX_MAP_PAGES) = {};
++	bool sw = false;
++	int ret;
++
++	for (k = 0; k < f->map_pages; k++)
++		nd += test_bit(k, f->map_dirty);
++	if (!nd)
++		return 0;
++	if (b <= p * nd + f16(f, FI_MAP_POS)) {
++		ret = queue_get(f, &nb);
++		if (ret)
++			return ret;
++		sf16(f, FI_MAP_BLK, nb);
++		queue_in(f, old);
++		sf16(f, FI_MAP_POS, (u16)-p);
++		sw = true;
++	}
++	for (k = 0; k < f->map_pages; k++) {
++		if (!test_bit(k, f->map_dirty))
++			continue;
++		ret = save_map_page(f, k);
++		if (ret)
++			return ret;
++		clear_bit(k, f->map_dirty);
++		set_bit(k, written);
++	}
++	for (k = 0; sw && k < f->map_pages; k++) {
++		if (test_bit(k, written))
++			continue;
++		ret = save_map_page(f, k);	/* from RAM: identical to the copy on the flash */
++		if (ret)
++			return ret;
++	}
++	/* like the original's map page cache after loading */
++	for (k = 0; k < 0x40; k++)
++		f->ftl[FI_MAP_SLOT + k] = k < f->map_pages ? k : 0;
++	sf32(f, FI_MAP_DIRTY, 0);
++	sf32(f, FI_MAP_DIRTY + 4, 0);
++	dbg(f, "%u map pages saved in block %u\n", nd, f16(f, FI_MAP_BLK));
++	return 0;
++}
++
++/* orig: ExchPageSaveRemapData */
++static int save_xmap(struct rkftl *f)
++{
++	u32 b = spb(f), p = spp(f), n = (p + 0x3f) / p, i, stamp;
++	u16 t[MAX_SPP], nb;
++	int ret;
++
++	sf32(f, FI_XMAP_MAGIC, 0x8000);
++	if (f16(f, FI_XMAP_BLK) != 0xffff) {
++		if (p * n + f16(f, FI_XMAP_END) < b)
++			goto write;
++		queue_in(f, f16(f, FI_XMAP_BLK));
++	}
++	ret = queue_get(f, &nb);
++	if (ret)
++		return ret;
++	sf16(f, FI_XMAP_END, 0);
++	sf16(f, FI_XMAP_BLK, nb);
++write:
++	stamp = jiffies;
++	sf32(f, FI_XMAP_STAMP, stamp);
++	for (i = 0; i < n; i++) {
++		tags_init(t);
++		t[0] = i;
++		t[1] = n;
++		t[2] = f32(f, FI_XMAP_MAGIC);
++		t[3] = stamp;
++		t[4] = f32(f, FI_XMAP_MAGIC) >> 16;
++		t[5] = stamp >> 16;
++		t[6] = t[7] = 0;
++		ret = ftl_prog(f, f16(f, FI_XMAP_BLK) * b + f16(f, FI_XMAP_END),
++			       (u8 *)f->xmap + i * p * 512, t);
++		if (ret)
++			return ret;
++		sf16(f, FI_XMAP_END, f16(f, FI_XMAP_END) + p);
++	}
++	return 0;
++}
++
++/* orig: SaveWLEcInfo */
++static int save_wl(struct rkftl *f)
++{
++	u32 b = spb(f), p = spp(f), n = f16(f, FI_WL_PAGES), i;
++	u16 t[MAX_SPP], nb;
++	int ret;
++
++	if (f16(f, FI_WL_BLK) == 0xffff) {
++		ret = queue_get(f, &nb);
++		if (ret)
++			return ret;
++		sf16(f, FI_WL_END, 0);
++		sf16(f, FI_WL_BLK, nb);
++	}
++	if (b < n * p + f16(f, FI_WL_END)) {
++		queue_in(f, f16(f, FI_WL_BLK));
++		ret = queue_get(f, &nb);
++		if (ret)
++			return ret;
++		sf16(f, FI_WL_END, 0);
++		sf16(f, FI_WL_BLK, nb);
++	}
++	for (i = 0; i < n; i++) {
++		tags_init(t);
++		t[0] = TAG_WL;
++		t[1] = i;
++		ret = ftl_prog(f, f16(f, FI_WL_BLK) * b + f16(f, FI_WL_END), f->ec + i * p * 512, t);
++		if (ret)
++			return ret;
++		sf16(f, FI_WL_END, f16(f, FI_WL_END) + p);
++	}
++	return 0;
++}
++
++/*
++ * orig: PwrOffSaveRemapTbl. close=false (0x55530000): at the first write after a valid snapshot it
++ * writes a page with tag 0 = "FTL open". close=true (0x55531111): saves map, cache positions,
++ * exchange maps, erase counts and the snapshot with tag 0xf400.
++ */
++static int ftl_save(struct rkftl *f, bool close)
++{
++	u32 b = spb(f), p = spp(f), u, o;
++	u16 t[MAX_SPP];
++	int ret, k;
++
++	if (!close && !f16(f, FI_CLEAN))
++		return 0;
++	if (f16(f, FI_SNAP_POS) >= b)
++		sf16(f, FI_SNAP_POS, 0);
++	if (close && !f16(f, FI_CLEAN)) {
++		ret = save_map(f);
++		if (ret)
++			return ret;
++		for (k = 0; k < NCACHE; k++) {		/* orig: PwrOffSaveCacheLocInfo */
++			struct rkftl_cache *c = &f->cache[k];
++
++			sf16(f, FI_CACHE_BLK + 2 * k, c->valid ? c->blk : 0);
++			sf16(f, FI_CACHE_OFF + 2 * k, c->valid ? c->off : 0);
++		}
++		ret = save_xmap(f);
++		if (ret)
++			return ret;
++		ret = save_wl(f);
++		if (ret)
++			return ret;
++	}
++	tags_init(t);
++	t[0] = close ? TAG_SNAPSHOT : 0;
++	if (!close)
++		sf16(f, FI_CLEAN, 0);
++	if (f16(f, FI_CLEAN))
++		return 0;			/* nothing new to save */
++	if (close)
++		sf16(f, FI_CLEAN, 1);
++
++	/* page: gFtlInfo (0x1000 bytes loaded by the original) + map page cache */
++	memcpy(f->pbuf, f->ftl, FI_SNAP);
++	if (f->snap_tail)
++		memcpy(f->pbuf + FI_SNAP, f->snap_tail, p * 512 - FI_SNAP);
++	else
++		memset(f->pbuf + FI_SNAP, 0, p * 512 - FI_SNAP);
++	for (u = 0; u < f->map_pages; u++) {
++		o = FI_MAP_CACHE + u * 0x400;
++		if (o >= p * 512)
++			break;
++		memcpy(f->pbuf + o, (u8 *)f->map + u * 0x400, min_t(u32, 0x400, p * 512 - o));
++	}
++	f->wr_magic = true;
++	ret = ftl_prog(f, f->remap_blk * b + f16(f, FI_SNAP_POS), f->pbuf, t);
++	f->wr_magic = false;
++	if (ret)
++		return ret;
++	dev_dbg(f->dev, "snapshot %s in block %u page %u\n", close ? "saved" : "\"open\"",
++		f->remap_blk, f16(f, FI_SNAP_POS) / p);
++	sf16(f, FI_SNAP_POS, f16(f, FI_SNAP_POS) + p);
++	return 0;
++}
++
++/* orig: FtlWrite(0, lba, n, buf), with the cache always written at once (FtlDelayWriteCacheEn(0)) */
++static int ftl_write(struct rkftl *f, u32 lba, u32 n, const u8 *buf)
++{
++	u32 b = spb(f), p = spp(f), off = lba % p, left = n, run = 0, run_lba = 0, inval = 0;
++	const u8 *src = buf, *run_src = buf;
++	struct rkftl_cache *c;
++	int ret, k;
++
++	BUILD_BUG_ON(NCACHE > 32);
++	if (!f->wr_enabled)
++		return -EROFS;
++	if (f->wr_failed)
++		return -EIO;
++	if (lba < f->rsvd_lba || (u64)lba + n > (u64)f16(f, FI_LOGBLK) * b)
++		return -EINVAL;
++	/*
++	 * System area (misc..backup): the original protects it (FtlSetSysProtAddr) and only the firmware
++	 * update writes it. Exchange blocks stay active even after a clean close, and at the next start
++	 * FtlSetSysProtAddr would close those of the area without copying the missing pages: so nothing
++	 * is written here.
++	 */
++	if (lba < f->sys_end_lba)
++		return -EPERM;
++	ret = ftl_save(f, false);
++	if (ret)
++		return ret;
++	sf16(f, FI_LAST_LBLK, lba / b);
++
++	/* starts in the middle of a page: to the cache */
++	if (off) {
++		u32 cnt = min(left, p - off);
++
++		ret = cache_open_w(f, lba, &c);
++		if (ret)
++			return ret;
++		memcpy(c->data + off * 512, src, cnt * 512);
++		c->bitmap |= GENMASK(off + cnt - 1, off);
++		lba += cnt;
++		left -= cnt;
++		src += cnt * 512;
++		ret = n <= 16 ? cache_write(f, c) : cache_free(f, c);
++		if (ret)
++			return ret;
++	}
++	/* whole pages */
++	while (left >= p) {
++		for (k = 0; k < NCACHE; k++) {
++			c = &f->cache[k];
++			if (c->valid && c->lba + p == lba && !(inval & BIT(k))) {
++				/* the page before goes first */
++				ret = cache_free(f, c);
++				if (ret)
++					return ret;
++				break;
++			}
++		}
++		for (k = 0; k < NCACHE; k++) {
++			c = &f->cache[k];
++			if (c->valid && c->lba == lba) {	/* superseded by this write */
++				inval |= BIT(k);
++				break;
++			}
++		}
++		if (!run) {
++			run_src = src;
++			run_lba = lba;
++		}
++		run++;
++		lba += p;
++		src += p * 512;
++		left -= p;
++	}
++	ret = ftl_write_page(f, run_lba, run_src, run);
++	if (ret)
++		return ret;
++	/*
++	 * Superseded cache pages: marked empty only after the new data are in the block. The original
++	 * marks them first: with a power cut in between, the rebuild finds neither the cache nor the new
++	 * data, and those sectors go back to a content older than the one before the write. This way
++	 * every sector is either the previous one or the new one.
++	 */
++	for (k = 0; k < NCACHE; k++) {
++		if (!(inval & BIT(k)))
++			continue;
++		ret = cache_invalid(f, &f->cache[k]);
++		if (ret)
++			return ret;
++	}
++	/* ends in the middle of a page: to the cache */
++	if (left) {
++		ret = cache_open_w(f, lba, &c);
++		if (ret)
++			return ret;
++		memcpy(c->data, src, left * 512);
++		c->bitmap |= GENMASK(left - 1, 0);
++		ret = cache_write(f, c);
++	}
++	return ret;
++}
++
++/*
++ * orig: FtlSetSysProtAddr, called by Android at every start with the end of the partition "backup":
++ * the system area (physical blocks up to that of the last sector) is not erased or programmed
++ * again, and its blocks never go back to the free queue.
++ */
++static int ftl_sys_prot(struct rkftl *f, u32 end_lba)
++{
++	u32 b = spb(f), prot, i, j, k;
++	u16 head, cnt, s, start;
++
++	if (!end_lba || end_lba > (u32)f16(f, FI_LOGBLK) * b || ftl_remap(f, end_lba - 1, &prot))
++		return -EINVAL;
++	start = ftl_remap_blk(f, (end_lba - 1) / b) + 1;
++	f->sys_prot_addr = prot;
++	f->sys_prot_blk = prot / b;
++	sf16(f, FI_SYS_START, start);
++	sf16(f, FI_WL_NBLK, f16(f, FI_EC_N) - start);
++	sf16(f, FI_SYS_LBLK, end_lba / b);
++	if (f16(f, FI_WL_THR) < f16(f, FI_EC_MAX)) {	/* (without FindMinLbaEcCountLba) */
++		s = f16(f, FI_EC_MAX);
++		sf16(f, FI_WL_THR, s);
++		sf16(f, FI_WL_THR_LO, s - 0x40);
++		if (f16(f, FI_WL_NBLK) &&
++		    (u16)(f32(f, FI_EC_SUM) / f16(f, FI_WL_NBLK)) < (u16)(s - 0x40))
++			sf16(f, FI_WL_THR_LO, f16(f, FI_EC_MIN));
++	}
++	/* the original disables the exchange blocks in the area: here we give up writing */
++	for (k = 0; k < NXCHG; k++) {
++		if (f->ftl[xe(k, XE_ACTIVE)] && f32(f, xe(k, XE_CUR)) <= prot) {
++			dev_err(f->dev, "exchange block %u in the system area\n", k);
++			return -EBUSY;
++		}
++	}
++	/* free blocks in the system area: out of the queue */
++	cnt = f16(f, FI_Q_CNT);
++	head = f16(f, FI_Q_HEAD);
++	for (i = 0; i < cnt; i++) {
++		if (q_get(f, head + i) > f->sys_prot_blk)
++			continue;
++		dbg(f, "free block %u in the system area: removed from the queue\n", q_get(f, head + i));
++		for (j = 0; j < i; j++)
++			q_set(f, head + i - j, q_get(f, head + i - j - 1));
++		cnt--;
++		i--;
++		head = (head + 1) & (Q_SIZE - 1);
++	}
++	sf16(f, FI_Q_CNT, cnt);
++	sf16(f, FI_Q_HEAD, head);
++	if (f16(f, FI_Q_REST) > cnt)
++		sf16(f, FI_Q_REST, cnt);
++	dev_info(f->dev, "system area up to physical block %u (logical sector 0x%x), first free block %u\n",
++		 f->sys_prot_blk, end_lba, start);
++	return 0;
++}
++
++/*
++ * Second part of the rebuild, only with write=1 (orig: GetRemapTbl, free queue and SetBlkEcCount;
++ * RemapTblInit). After this the tables are complete as after a normal load: the first close writes
++ * map, erase counts, exchange maps and a new snapshot, and the FTL is "closed" again. Only the
++ * configuration fields and the statistics (wear leveling thresholds, system area, write counters)
++ * come from the last valid snapshot; the blocks of the tables (map, erase counts, exchange maps)
++ * are taken new from the queue when closing, because the old ones may have been reused after the
++ * snapshot.
++ */
++static int ftl_rebuild_rw(struct rkftl *f, const unsigned long *used_in, u16 *ec_tag,
++			  const u16 *ring, unsigned int nring, u32 ring_seq, u16 lblk, u32 lseq,
++			  u16 stale)
++{
++	u32 b = spb(f), p = spp(f), nphys = f16(f, FI_PHYSBLK), pos, end, pass, k, l, n;
++	u8 xchg[NXCHG * FI_XCHG_SIZE], *snap = f->bounce;
++	u16 *t = f->bounce_tag, logblk = f16(f, FI_LOGBLK), emin = 0xffff, emax = 0;
++	unsigned long *used;
++	bool found;
++	int ret;
++
++	/*
++	 * The last closed snapshot (0xf400) of the snapshot block. The "open" pages (tag 0) are written
++	 * by whoever opens the FTL (loader, recovery) with its state at that time, incomplete on this
++	 * tablet (byte 0 at 0, erase counts and system area not set): they are used only if there is no
++	 * closed one, for example when the block has just been started again. If the power cut fell
++	 * between the erase of the block and its first page there is nothing: read-only.
++	 */
++	for (end = 0; end < b; end += p)
++		if (!flash_read(f, f->remap_blk * b + end, 1, NULL, t) && t[0] == 0xffff)
++			break;
++	found = false;
++	for (pass = 0; pass < 2 && !found; pass++) {
++		for (pos = end; pos >= p && !found;) {
++			pos -= p;
++			found = !flash_read(f, f->remap_blk * b + pos, p, snap, t) &&
++				t[0] == (pass ? 0 : TAG_SNAPSHOT) &&
++				get_unaligned_le16(snap + FI_VERSION) == FTL_VERSION &&
++				get_unaligned_le32(snap + FI_SPP) == f32(f, FI_SPP);
++		}
++	}
++	if (!found) {
++		dev_err(f->dev, "rebuild: no snapshot to take the configuration from\n");
++		return -ENOENT;
++	}
++	f->pagebuf_addr = ~0u;
++	if (get_unaligned_le16(snap + FI_LOGBLK) != logblk ||
++	    get_unaligned_le16(snap + FI_PHYSBLK) != nphys ||
++	    get_unaligned_le16(snap + FI_SYSBLK) != f16(f, FI_SYSBLK)) {
++		dev_err(f->dev, "rebuild: inconsistent configuration snapshot (page %u: logical blocks %u/%u, physical %u/%u, system %u/%u)\n",
++			pos / p, get_unaligned_le16(snap + FI_LOGBLK), logblk,
++			get_unaligned_le16(snap + FI_PHYSBLK), nphys,
++			get_unaligned_le16(snap + FI_SYSBLK), f16(f, FI_SYSBLK));
++		return -EINVAL;
++	}
++	memcpy(xchg, &f->ftl[FI_XCHG], sizeof(xchg));
++	memcpy(f->ftl, snap, FI_SNAP);
++	memcpy(&f->ftl[FI_XCHG], xchg, sizeof(xchg));
++	f->ftl[FI_INIT] = 1;		/* orig: FtlInit, after GetRemapTbl */
++	kvfree(f->snap_tail);
++	f->snap_tail = p * 512 > FI_SNAP ? kvmemdup(snap + FI_SNAP, p * 512 - FI_SNAP, GFP_KERNEL) : NULL;
++	dev_info(f->dev, "rebuild: configuration from the %s snapshot at page %u\n",
++		 t[0] ? "closed" : "open", pos / p);
++
++	/* erase counts: the saved ones, then tag 7 of each block */
++	ret = ftl_load_wl(f);
++	if (ret) {
++		dev_warn(f->dev, "rebuild: saved erase counts unreadable (%d): only from the tags\n", ret);
++		n = f16(f, FI_WL_PAGES) * p * 512;
++		if (!n || n > 0x10000)
++			return -EINVAL;
++		kvfree(f->ec);
++		f->ec_size = n;
++		f->ec = kvzalloc(n, GFP_KERNEL);
++		if (!f->ec)
++			return -ENOMEM;
++	}
++	for (k = 0; k < nphys; k++) {
++		if (ec_tag[k] != 0xffff && ec_tag[k] > ec_get(f, k))
++			ec_set(f, k, ec_tag[k]);
++		if (k >= f16(f, FI_SYSBLK) && k < f16(f, FI_EC_N) && !rb_bad(f, k)) {
++			emin = min(emin, ec_get(f, k));
++			emax = max(emax, ec_get(f, k));
++		}
++	}
++	sf16(f, FI_EC_MIN, emin);
++	sf16(f, FI_EC_MAX, max(emax, f16(f, FI_EC_MAX)));
++	sf16(f, FI_WL_TRIG, 0);
++
++	/* blocks in use: data, exchanges, cache ring, log, fixed tables */
++	used = kvmemdup(used_in, BITS_TO_LONGS(nphys) * sizeof(long), GFP_KERNEL);
++	if (!used)
++		return -ENOMEM;
++	for (k = 0; k < f16(f, FI_SYSBLK) && k < nphys; k++)
++		set_bit(k, used);
++	set_bit(f->remap_blk, used);
++	set_bit(f->bbt_blk[0], used);
++	set_bit(f->bbt_blk[1], used);
++	for (k = 0; k < f->bbt_count; k++)
++		if (f->bbt_list[k] < nphys)
++			set_bit(f->bbt_list[k], used);
++	for (l = 0; l < logblk; l++) {
++		u16 x = ftl_remap_blk(f, l);
++
++		if (x && x < nphys)
++			set_bit(x, used);
++	}
++	for (k = 0; k < NXCHG; k++) {
++		if (!f->ftl[xe(k, XE_ACTIVE)])
++			continue;
++		set_bit((f32(f, xe(k, XE_END)) - b) / b, used);
++		set_bit(f32(f, xe(k, XE_OLD)) / b, used);
++	}
++	/*
++	 * cache ring: the last 16 blocks, from the oldest; the last one is written. The older ones stay
++	 * in use if they have valid pages, until they are rewritten in ftl_rebuild_close.
++	 */
++	f->rb_nextra = 0;
++	for (k = 0; k + 16 < nring; k++) {
++		for (l = 0; l < NCACHE; l++)
++			if (f->cache[l].valid && f->cache[l].blk == ring[k])
++				break;
++		if (l < NCACHE && f->rb_nextra < ARRAY_SIZE(f->rb_extra)) {
++			f->rb_extra[f->rb_nextra++] = ring[k];
++			set_bit(ring[k], used);
++		} else if (l < NCACHE) {
++			kvfree(used);
++			return -ENOSPC;
++		}
++	}
++	if (nring > 16) {
++		ring += nring - 16;
++		nring = 16;
++	}
++	for (k = 0; k < nring; k++)
++		set_bit(ring[k], used);
++	if (lblk != 0xffff)
++		set_bit(lblk, used);
++	for (k = 0; k < 16; k++)
++		sf16(f, FI_CR_BLK + 2 * k, k < nring ? ring[k] : 0);
++	for (k = 0; k < NCACHE; k++) {
++		sf16(f, FI_CACHE_BLK + 2 * k, 0);
++		sf16(f, FI_CACHE_OFF + 2 * k, 0);
++	}
++	if (nring) {
++		sf32(f, FI_CR_IDX, nring - 1);
++		sf32(f, FI_CR_POS, rb_first_free(f, ring[nring - 1]));
++		sf32(f, FI_CR_SEQ, ring_seq);
++	} else {
++		sf32(f, FI_CR_IDX, ~0u);
++		sf32(f, FI_CR_POS, ~0u);
++	}
++
++	/* log of the exchange blocks: continue in the newest block */
++	if (lblk != 0xffff) {
++		sf16(f, FI_LP_BLK, lblk);
++		sf16(f, FI_LP_POS, rb_first_free(f, lblk));
++		sf32(f, FI_LP_SEQ, lseq);
++	} else {
++		sf16(f, FI_LP_BLK, 0xffff);
++	}
++
++	/* tables: new blocks when closing */
++	sf16(f, FI_MAP_BLK, 0);
++	sf16(f, FI_MAP_POS, (u16)-p);
++	memset(&f->ftl[FI_MAP_OFF], 0, FI_MAP_SLOT - FI_MAP_OFF);
++	for (k = 0; k < f->map_pages; k++)
++		set_bit(k, f->map_dirty);
++	sf16(f, FI_WL_BLK, 0xffff);
++	sf16(f, FI_WL_END, 0);
++	sf16(f, FI_XMAP_BLK, 0xffff);
++	sf16(f, FI_XMAP_END, 0);
++	sf16(f, FI_SNAP_POS, rb_first_free(f, f->remap_blk));
++	sf16(f, FI_CLEAN, 0);
++
++	/* free queue: all the others, in order of erase count (orig: QueueIn) */
++	sf16(f, FI_Q_HEAD, 0);
++	sf16(f, FI_Q_TAIL, 0);
++	sf16(f, FI_Q_CNT, 0);
++	sf16(f, FI_Q_REST, 0);
++	n = 0;
++	for (k = f16(f, FI_SYSBLK); k < nphys; k++) {
++		if (test_bit(k, used))
++			continue;
++		queue_in(f, k);
++		n++;
++	}
++	kvfree(used);
++	f->pagebuf_addr = ~0u;
++	f->tables_ok = true;
++	f->rb_stale = stale;
++	dev_warn(f->dev, "rebuild for writing: %u free blocks, erases %u-%u, cache ring %u blocks, log %s\n",
++		 n, emin, f16(f, FI_EC_MAX), nring, lblk != 0xffff ? "resumed" : "new");
++	return 0;
++}
++
++/*
++ * After a rebuild with write=1, with writing enabled: erase the third block of an interrupted merge
++ * (its counter is higher than that of the new exchange block: if it stayed there, the next rebuild
++ * would choose it), close the log entry like the "end" of xchg_lostpwr, and save a closed snapshot.
++ */
++static int ftl_rebuild_close(struct rkftl *f)
++{
++	u32 b = spb(f), p = spp(f);
++	u16 x = f->rb_stale;
++	unsigned int k;
++	int ret;
++
++	if (x < f16(f, FI_PHYSBLK)) {
++		ret = flash_erase(f, x * spb(f));
++		if (ret)
++			return ftl_fail(f, ret, "erase of block", x);
++		ec_set(f, x, ec_get(f, x) + 1);
++		ret = xchg_lostpwr(f, 0, 0, false);
++		if (ret)
++			return ret;
++		f->rb_stale = 0xffff;
++		dev_warn(f->dev, "rebuild: block %u discarded and erased\n", x);
++	}
++	/*
++	 * exchanges that are full, or out of order one page before the end: the driver closes them right
++	 * after writing (ftl_write_page), here the same is done before any other write
++	 */
++	for (k = 0; k < NXCHG; k++) {
++		u32 cur = f32(f, xe(k, XE_CUR)), end = f32(f, xe(k, XE_END));
++
++		if (!f->ftl[xe(k, XE_ACTIVE)])
++			continue;
++		if (cur == end || (cur + p == end && f->ftl[xe(k, XE_REMAP)])) {
++			dev_info(f->dev, "rebuild: exchange %u (logical block %u) full: closed\n", k,
++				 f16(f, xe(k, XE_LBLK)));
++			ret = xchg_close(f, k);
++			if (ret)
++				return ret;
++		}
++	}
++	(void)b;
++	if (f->rb_nextra) {
++		unsigned int i, n = 0;
++
++		/* cache pages in the blocks beyond the ring: rewritten, then the blocks become free */
++		for (k = 0; k < NCACHE; k++) {
++			struct rkftl_cache *c = &f->cache[k];
++
++			for (i = 0; c->valid && i < f->rb_nextra; i++)
++				if (c->blk == f->rb_extra[i])
++					break;
++			if (!c->valid || i == f->rb_nextra)
++				continue;
++			ret = cache_write(f, c);
++			if (ret)
++				return ret;
++			n++;
++		}
++		for (i = 0; i < f->rb_nextra; i++)
++			queue_in(f, f->rb_extra[i]);
++		dev_warn(f->dev, "rebuild: %u cache pages rewritten from %u blocks outside the ring\n",
++			 n, f->rb_nextra);
++		f->rb_nextra = 0;
++	}
++	return ftl_save(f, true);
++}
++
++/* checks before allowing writes */
++static int ftl_write_check(struct rkftl *f)
++{
++	u32 b = spb(f), p = spp(f), i, k;
++	u16 cnt = f16(f, FI_Q_CNT), head = f16(f, FI_Q_HEAD);
++
++	if (!f->tables_ok) {
++		dev_err(f->dev, "tables loaded with force=1\n");
++		return -EINVAL;
++	}
++	if (gver(f) < 4 || !g8(f, GI_LARGE) || !g8(f, GI_ECC)) {
++		dev_err(f->dev, "controller or NAND not supported for writing\n");
++		return -EINVAL;
++	}
++	if (g16(f, GI_SYSBLK) < 3) {
++		dev_err(f->dev, "IDBlock area of %u blocks: the original would not write\n",
++			g16(f, GI_SYSBLK));
++		return -EINVAL;
++	}
++	if (f->rsvd_lba) {
++		dev_err(f->dev, "reserved area of %u sectors: case not verified\n",
++			f->rsvd_lba);
++		return -EINVAL;
++	}
++	if (f->ftl[FI_INIT] != 1 || p > 32 || b % p || b / p > 0x100 ||
++	    ((p + 0x3f) / p) * p * 512 > 0x8000 || p * 512 < FI_SNAP) {
++		dev_err(f->dev, "FTL geometry not supported for writing\n");
++		return -EINVAL;
++	}
++	if (!f->ec || f16(f, FI_EC_N) > f16(f, FI_PHYSBLK) || 2 * f16(f, FI_EC_N) > f->ec_size) {
++		dev_err(f->dev, "invalid erase count table\n");
++		return -EINVAL;
++	}
++	if (!(f32(f, FI_CR_IDX) < 16 || (f32(f, FI_CR_IDX) == ~0u && f32(f, FI_CR_POS) == ~0u))) {
++		dev_err(f->dev, "invalid cache ring\n");
++		return -EINVAL;
++	}
++	if (cnt > Q_SIZE || f16(f, FI_Q_REST) > cnt ||
++	    ((head + cnt) & (Q_SIZE - 1)) != f16(f, FI_Q_TAIL)) {
++		dev_err(f->dev, "invalid queue of the free blocks\n");
++		return -EINVAL;
++	}
++	for (i = 0; i < cnt; i++) {
++		u16 x = q_get(f, head + i);
++		bool meta = x == f16(f, FI_MAP_BLK) || x == f16(f, FI_WL_BLK) ||
++			    x == f16(f, FI_XMAP_BLK) || x == f16(f, FI_LP_BLK);
++
++		for (k = 0; k < 16; k++)
++			meta |= x == f16(f, FI_CR_BLK + 2 * k);
++		if (blk_in_use(f, x) || meta) {
++			dev_err(f->dev, "the free block %u is in use\n", x);
++			return -EINVAL;
++		}
++	}
++	if (cnt < 8) {
++		dev_err(f->dev, "only %u free blocks\n", cnt);
++		return -ENOSPC;
++	}
++	for (k = 0; k < NXCHG; k++) {
++		u32 cur = f32(f, xe(k, XE_CUR)), end = f32(f, xe(k, XE_END));
++
++		if (!f->ftl[xe(k, XE_ACTIVE)])
++			continue;
++		/* full: only after a rebuild, and ftl_rebuild_close closes it right away */
++		if (end % b || cur < end - b || cur > end || (cur == end && !f->rebuilt) ||
++		    (cur - (end - b)) % p ||
++		    f32(f, xe(k, XE_OLD)) % b || f16(f, xe(k, XE_LBLK)) >= f16(f, FI_LOGBLK) ||
++		    ftl_remap_blk(f, f16(f, xe(k, XE_LBLK))) != (end - b) / b) {
++			dev_err(f->dev, "inconsistent exchange block %u\n", k);
++			return -EINVAL;
++		}
++	}
++	return 0;
++}
++
++static int ftl_write_init(struct rkftl *f, u32 sys_end)
++{
++	u32 p = spp(f);
++	int ret = ftl_write_check(f);
++
++	if (ret)
++		return ret;
++	f->wbuf = kvmalloc(p * 512, GFP_KERNEL);
++	f->cbuf = kvmalloc(p * 512, GFP_KERNEL);
++	f->pbuf = kvmalloc(p * 512, GFP_KERNEL);
++	f->reqbuf = kvmalloc(MAX_REQ_SECTORS * 512, GFP_KERNEL);
++	if (!f->wbuf || !f->cbuf || !f->pbuf || !f->reqbuf)
++		return -ENOMEM;
++	ret = ftl_sys_prot(f, sys_end);
++	if (ret)
++		return ret;
++	f->sys_end_lba = sys_end;
++	f->wr_enabled = true;
++	return 0;
++}
++
++/* orig: FtlClose */
++static void rkftl_close(struct rkftl *f, bool stop)
++{
++	int ret;
++
++	mutex_lock(&f->lock);
++	if (f->wr_enabled && !f->wr_failed) {
++		ret = ftl_save(f, true);
++		if (ret)
++			dev_err(f->dev, "saving the tables failed (%d)\n", ret);
++		else
++			dev_info(f->dev, "FTL tables saved (%llu pages written, %llu blocks erased)\n",
++				 f->n_prog, f->n_erase);
++	} else if (f->wr_failed) {
++		dev_err(f->dev, "FTL tables not saved after an error: they will be rebuilt at the next start\n");
++	}
++	if (stop)
++		f->wr_enabled = false;
++	mutex_unlock(&f->lock);
++}
++
++/* ------------------------------------------------------------------------------------------ */
++/* block devices                                                                              */
++
++static blk_status_t rkftl_queue_rq(struct blk_mq_hw_ctx *hctx, const struct blk_mq_queue_data *bd)
++{
++	struct request *rq = bd->rq;
++	struct rkftl_part *pt = rq->q->queuedata;
++	struct rkftl *f = pt->ftl;
++	struct req_iterator iter;
++	struct bio_vec bv;
++	sector_t sec = blk_rq_pos(rq);
++	int ret = 0;
++
++	blk_mq_start_request(rq);
++	if ((req_op(rq) != REQ_OP_READ && req_op(rq) != REQ_OP_WRITE) ||
++	    sec + blk_rq_sectors(rq) > pt->nr) {
++		blk_mq_end_request(rq, BLK_STS_IOERR);
++		return BLK_STS_OK;
++	}
++	if (req_op(rq) == REQ_OP_WRITE) {
++		u32 n = blk_rq_sectors(rq), done = 0;
++
++		if (n > MAX_REQ_SECTORS) {
++			blk_mq_end_request(rq, BLK_STS_IOERR);
++			return BLK_STS_OK;
++		}
++		mutex_lock(&f->lock);
++		if (!f->wr_enabled) {
++			ret = -EROFS;
++		} else {
++			/* the whole request at once: whole pages do not go through the cache */
++			rq_for_each_segment(bv, rq, iter) {
++				memcpy_from_bvec(f->reqbuf + done, &bv);
++				done += bv.bv_len;
++			}
++			ret = ftl_write(f, pt->start + sec, n, f->reqbuf);
++		}
++		mutex_unlock(&f->lock);
++		blk_mq_end_request(rq, errno_to_blk_status(ret));
++		return BLK_STS_OK;
++	}
++	mutex_lock(&f->lock);
++	rq_for_each_segment(bv, rq, iter) {
++		void *p = bvec_kmap_local(&bv);
++		u32 n = bv.bv_len >> SECTOR_SHIFT;
++		int r = ftl_read(f, pt->start + sec, n, p);
++
++		flush_dcache_page(bv.bv_page);
++		kunmap_local(p);
++		if (r)
++			ret = r;
++		sec += n;
++	}
++	mutex_unlock(&f->lock);
++	blk_mq_end_request(rq, errno_to_blk_status(ret));
++	return BLK_STS_OK;
++}
++
++static const struct blk_mq_ops rkftl_mq_ops = {
++	.queue_rq = rkftl_queue_rq,
++};
++
++static const struct block_device_operations rkftl_fops = {
++	.owner = THIS_MODULE,
++};
++
++static int rkftl_add_disk(struct rkftl *f, struct rkftl_part *pt)
++{
++	struct queue_limits lim = {
++		.logical_block_size = 512,
++		.physical_block_size = 4096,
++		.max_hw_sectors = MAX_REQ_SECTORS,
++		.max_segments = 128,
++	};
++	struct gendisk *d;
++	int ret;
++
++	d = blk_mq_alloc_disk(&f->tag_set, &lim, pt);
++	if (IS_ERR(d))
++		return PTR_ERR(d);
++	d->fops = &rkftl_fops;
++	d->private_data = pt;
++	d->flags |= GENHD_FL_NO_PART;
++	strscpy(d->disk_name, pt->name, sizeof(d->disk_name));
++	set_capacity(d, pt->nr);
++	/* with write=1 the disks that start in the system area stay read-only */
++	set_disk_ro(d, !f->wr_enabled || pt->start < f->sys_end_lba);
++	ret = device_add_disk(f->dev, d, NULL);
++	if (ret) {
++		put_disk(d);
++		return ret;
++	}
++	pt->disk = d;
++	return 0;
++}
++
++/* "size@off(name),..." in sectors; size "-" = up to the end */
++static int rkftl_parse_parts(struct rkftl *f, sector_t total)
++{
++	const char *s = parts;
++	unsigned int n = 1;
++	const char *c;
++
++	for (c = s; c && *c; c++)
++		n += *c == ',';
++	f->part = devm_kcalloc(f->dev, n + 1, sizeof(*f->part), GFP_KERNEL);
++	if (!f->part)
++		return -ENOMEM;
++	f->part[0] = (struct rkftl_part){ .ftl = f, .start = 0, .nr = total };
++	strscpy(f->part[0].name, "rkftl", sizeof(f->part[0].name));
++	f->nparts = 1;
++
++	while (s && *s) {
++		struct rkftl_part *pt = &f->part[f->nparts];
++		unsigned long long size = 0, off;
++		const char *e;
++		char *end;
++		size_t len;
++
++		if (*s == '-') {
++			size = ~0ull;
++			end = (char *)s + 1;
++		} else {
++			size = simple_strtoull(s, &end, 0);
++		}
++		if (*end != '@')
++			goto bad;
++		off = simple_strtoull(end + 1, &end, 0);
++		if (*end != '(' || !(e = strchr(end, ')')))
++			goto bad;
++		len = min_t(size_t, e - end - 1, sizeof(pt->name) - 7);
++		if (size == ~0ull)
++			size = off < total ? total - off : 0;
++		if (!size || off + size > total) {
++			dev_warn(f->dev, "partition outside the NAND: ignored\n");
++		} else {
++			pt->ftl = f;
++			pt->start = off;
++			pt->nr = size;
++			snprintf(pt->name, sizeof(pt->name), "rkftl-%.*s", (int)len, end + 1);
++			f->nparts++;
++		}
++		s = e + 1;
++		if (*s == ',')
++			s++;
++	}
++	return 0;
++bad:
++	dev_err(f->dev, "invalid parts parameter near \"%s\"\n", s);
++	return -EINVAL;
++}
++
++/* ------------------------------------------------------------------------------------------ */
++
++/* echo 1 > /sys/.../sync: save the tables now (as at shutdown) */
++static ssize_t sync_store(struct device *dev, struct device_attribute *attr,
++			  const char *buf, size_t len)
++{
++	struct rkftl *f = dev_get_drvdata(dev);
++
++	rkftl_close(f, false);
++	return f->wr_failed ? -EIO : len;
++}
++static DEVICE_ATTR_WO(sync);
++
++static void rkftl_free(struct rkftl *f)
++{
++	int k;
++
++	for (k = 0; k < NCACHE; k++)
++		kvfree(f->cache[k].data);
++	kvfree(f->map);
++	kvfree(f->xmap);
++	kvfree(f->bbt_list);
++	kvfree(f->ec);
++	kvfree(f->snap_tail);
++	kvfree(f->wbuf);
++	kvfree(f->cbuf);
++	kvfree(f->pbuf);
++	kvfree(f->reqbuf);
++	kvfree(f->pagebuf);
++	kvfree(f->bounce);
++}
++
++/* ------------------------------------------------------------------------------------------ */
++/* debugfs (only reads the NAND): /sys/kernel/debug/rk30_ftl/block                             */
++/*   echo 149 > block; cat block     ->  for each FTL page: result of the read, tags 0-7       */
++
++static int dbg_blk_show(struct seq_file *m, void *v)
++{
++	struct rkftl *f = m->private;
++	u32 b = spb(f), p = spp(f), off;
++	u16 t[8];
++
++	mutex_lock(&f->lock);
++	if (f->dbg_blk >= f16(f, FI_PHYSBLK)) {
++		mutex_unlock(&f->lock);
++		return -EINVAL;
++	}
++	seq_printf(m, "block %u (sector 0x%x)\n", f->dbg_blk, f->dbg_blk * b);
++	for (off = 0; off < b; off += p) {
++		int ret = flash_read(f, f->dbg_blk * b + off, 8, NULL, t);
++
++		seq_printf(m, "%3u %4d %04x %04x %04x %04x %04x %04x %04x %04x\n", off / p, ret,
++			   t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]);
++	}
++	f->pagebuf_addr = ~0u;
++	mutex_unlock(&f->lock);
++	return 0;
++}
++
++static int dbg_blk_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, dbg_blk_show, inode->i_private);
++}
++
++static ssize_t dbg_blk_write(struct file *file, const char __user *buf, size_t len, loff_t *ppos)
++{
++	struct rkftl *f = ((struct seq_file *)file->private_data)->private;
++	u32 v;
++	int ret = kstrtou32_from_user(buf, len, 0, &v);
++
++	if (ret)
++		return ret;
++	f->dbg_blk = v;
++	return len;
++}
++
++static const struct file_operations dbg_blk_fops = {
++	.owner = THIS_MODULE,
++	.open = dbg_blk_open,
++	.read = seq_read,
++	.write = dbg_blk_write,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
++/* echo SECTOR > page; cat page  ->  data (hexadecimal) and tags of the FTL page */
++static int dbg_page_show(struct seq_file *m, void *v)
++{
++	struct rkftl *f = m->private;
++	u32 p = spp(f), sec = f->dbg_sec - f->dbg_sec % p;
++	u16 t[MAX_SPP];
++	u8 *buf;
++	int ret;
++
++	buf = kvmalloc(p * 512, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++	mutex_lock(&f->lock);
++	ret = flash_read(f, sec, p, buf, t);
++	f->pagebuf_addr = ~0u;
++	mutex_unlock(&f->lock);
++	seq_printf(m, "physical sector 0x%x: read %d, tags %*ph\n", sec, ret, 16, t);
++	seq_hex_dump(m, "", DUMP_PREFIX_OFFSET, 32, 1, buf, p * 512, false);
++	kvfree(buf);
++	return 0;
++}
++
++static int dbg_page_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, dbg_page_show, inode->i_private);
++}
++
++static ssize_t dbg_page_write(struct file *file, const char __user *buf, size_t len, loff_t *ppos)
++{
++	struct rkftl *f = ((struct seq_file *)file->private_data)->private;
++	u32 v;
++	int ret = kstrtou32_from_user(buf, len, 0, &v);
++
++	if (ret)
++		return ret;
++	if (v >= f16(f, FI_PHYSBLK) * spb(f))
++		return -EINVAL;
++	f->dbg_sec = v;
++	return len;
++}
++
++static const struct file_operations dbg_page_fops = {
++	.owner = THIS_MODULE,
++	.open = dbg_page_open,
++	.read = seq_read,
++	.write = dbg_page_write,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
++static int dbg_map_show(struct seq_file *m, void *v)
++{
++	struct rkftl *f = m->private;
++	u32 l, k, b = spb(f);
++
++	mutex_lock(&f->lock);
++	for (l = 0; l < f16(f, FI_LOGBLK); l++)
++		seq_printf(m, "L %u %u\n", l, ftl_remap_blk(f, l));
++	for (k = 0; k < NXCHG; k++)
++		if (f->ftl[xe(k, XE_ACTIVE)])
++			seq_printf(m, "X %u lblk %u new %u cur %u old %u remap %u\n", k,
++				   f16(f, xe(k, XE_LBLK)), (f32(f, xe(k, XE_END)) - b) / b,
++				   (f32(f, xe(k, XE_CUR)) % b) / spp(f), f32(f, xe(k, XE_OLD)) / b,
++				   f->ftl[xe(k, XE_REMAP)]);
++	for (k = 0; k < NCACHE; k++)
++		if (f->cache[k].valid)
++			seq_printf(m, "C %u lba 0x%x mask %08x blk %u off %u\n", k, f->cache[k].lba,
++				   f->cache[k].bitmap, f->cache[k].blk, f->cache[k].off);
++	mutex_unlock(&f->lock);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(dbg_map);
++
++static int dbg_first_show(struct seq_file *m, void *v)
++{
++	struct rkftl *f = m->private;
++	u32 pb, b = spb(f);
++	u16 t[8];
++
++	mutex_lock(&f->lock);
++	for (pb = 0; pb < f16(f, FI_PHYSBLK); pb++) {
++		int ret = flash_read(f, pb * b, 8, NULL, t);
++
++		seq_printf(m, "%u %d %04x %04x %04x %04x %04x %04x %04x %04x\n", pb, ret,
++			   t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]);
++		if (!(pb & 0xff))
++			cond_resched();
++	}
++	f->pagebuf_addr = ~0u;
++	mutex_unlock(&f->lock);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(dbg_first);
++
++static void rkftl_debugfs(struct rkftl *f)
++{
++	f->dbg_dir = debugfs_create_dir(DRV_NAME, NULL);
++	debugfs_create_file("block", 0600, f->dbg_dir, f, &dbg_blk_fops);
++	debugfs_create_file("map", 0400, f->dbg_dir, f, &dbg_map_fops);
++	debugfs_create_file("first", 0400, f->dbg_dir, f, &dbg_first_fops);
++	debugfs_create_file("page", 0600, f->dbg_dir, f, &dbg_page_fops);
++}
++
++static int rkftl_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct rkftl *f;
++	unsigned int i;
++	sector_t total;
++	int ret, k;
++
++	f = devm_kzalloc(dev, sizeof(*f), GFP_KERNEL);
++	if (!f)
++		return -ENOMEM;
++	f->dev = dev;
++	mutex_init(&f->lock);
++	platform_set_drvdata(pdev, f);
++
++	f->regs = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(f->regs))
++		return PTR_ERR(f->regs);
++	f->ahb = devm_clk_get_enabled(dev, "ahb");
++	if (IS_ERR(f->ahb))
++		return dev_err_probe(dev, PTR_ERR(f->ahb), "clock ahb\n");
++	f->nfc = devm_clk_get_optional_enabled(dev, "nfc");
++	if (IS_ERR(f->nfc))
++		return dev_err_probe(dev, PTR_ERR(f->nfc), "clock nfc\n");
++	f->ahb_khz = clk_get_rate(f->nfc ? f->nfc : f->ahb) / 1000;
++
++	f->pagebuf = kvmalloc(MAX_SPP_PHYS * 512, GFP_KERNEL);
++	f->bounce = kvmalloc(MAX_SPP * 512, GFP_KERNEL);
++	f->xmap = kvmalloc(0x8000, GFP_KERNEL);
++	if (!f->pagebuf || !f->bounce || !f->xmap) {
++		ret = -ENOMEM;
++		goto err_free;
++	}
++
++	mutex_lock(&f->lock);
++	ret = flash_init(f);
++	if (!ret) {
++		ftl_var_init(f);
++		for (k = 0; k < NCACHE; k++) {
++			f->cache[k].age = k;		/* orig: FtlCacheInit */
++			f->cache[k].data = kvmalloc(spp(f) * 512, GFP_KERNEL);
++			if (!f->cache[k].data)
++				ret = -ENOMEM;
++		}
++	}
++	if (!ret)
++		ret = ftl_get_bbt(f);
++	if (!ret)
++		ret = ftl_load_tables(f);
++	if (!ret && rebuild == 2 && f->tables_ok)
++		ret = ftl_rebuild_check(f);
++	mutex_unlock(&f->lock);
++	if (ret)
++		goto err_free;
++
++	total = (sector_t)f16(f, FI_LOGBLK) * spb(f);
++	dev_info(dev, "FTL %x: %u logical blocks of %u sectors = %llu MiB, %u active exchange blocks, %d pages in cache\n",
++		 f16(f, FI_VERSION), f16(f, FI_LOGBLK), spb(f), (unsigned long long)total >> 11,
++		 ftl_xchg_active(f), ({ int c = 0; for (k = 0; k < NCACHE; k++) c += f->cache[k].valid; c; }));
++
++	ret = rkftl_parse_parts(f, total);
++	if (ret)
++		goto err_free;
++
++	if (!wr_param && dry_run && f->rebuilt && f->tables_ok) {
++		u32 sys_end = 0;
++
++		for (i = 1; i < f->nparts; i++)
++			if (!strcmp(f->part[i].name, "rkftl-backup"))
++				sys_end = f->part[i].start + f->part[i].nr;
++		mutex_lock(&f->lock);
++		ret = ftl_write_check(f);
++		if (!ret)
++			ret = sys_end ? ftl_sys_prot(f, sys_end) : -ENOENT;
++		mutex_unlock(&f->lock);
++		dev_warn(dev, "dry_run: state for writing %s (%d): %u free blocks, %u open exchanges, %u cache blocks beyond the ring, block to discard %u, snapshot at page %u. Nothing written.\n",
++			 ret ? "NOT valid" : "valid", ret, f16(f, FI_Q_CNT), ftl_xchg_active(f),
++			 f->rb_nextra, f->rb_stale, f16(f, FI_SNAP_POS) / spp(f));
++		ret = 0;
++	}
++	if (wr_param) {
++		u32 sys_end = 0;
++
++		/* like rknand_base: SysImageWriteEndAdd = end of the partition "backup" */
++		for (i = 1; i < f->nparts; i++)
++			if (!strcmp(f->part[i].name, "rkftl-backup"))
++				sys_end = f->part[i].start + f->part[i].nr;
++		mutex_lock(&f->lock);
++		ret = sys_end ? ftl_write_init(f, sys_end) : -ENOENT;
++		mutex_unlock(&f->lock);
++		if (ret)
++			dev_err(dev, "writing NOT enabled (%d)%s: read-only disks\n", ret,
++				sys_end ? "" : ", the partition backup is missing in parts");
++		else
++			dev_warn(dev, "WRITING ENABLED: %u free blocks\n", f16(f, FI_Q_CNT));
++		if (!ret && f->rebuilt) {
++			/* tables from the tags: close right away, so that the flash has a snapshot again */
++			mutex_lock(&f->lock);
++			ret = ftl_rebuild_close(f);
++			mutex_unlock(&f->lock);
++			if (ret) {
++				dev_err(dev, "closing after the rebuild failed (%d): read-only\n", ret);
++				f->wr_enabled = false;
++			} else {
++				dev_warn(dev, "FTL closed after the rebuild: snapshot in block %u page %u\n",
++					 f->remap_blk, f16(f, FI_SNAP_POS) / spp(f) - 1);
++			}
++			ret = 0;
++		}
++	}
++
++	ret = blk_mq_alloc_sq_tag_set(&f->tag_set, &rkftl_mq_ops, 4, BLK_MQ_F_BLOCKING);
++	if (ret)
++		goto err_free;
++	if (f->wr_enabled) {
++		ret = device_create_file(dev, &dev_attr_sync);
++		if (ret)
++			goto err_tags;
++	}
++	for (i = 0; i < f->nparts; i++) {
++		ret = rkftl_add_disk(f, &f->part[i]);
++		if (ret) {
++			dev_err(dev, "disk %s: error %d\n", f->part[i].name, ret);
++			goto err_disks;
++		}
++	}
++	rkftl_debugfs(f);
++	return 0;
++
++err_disks:
++	while (i--) {
++		del_gendisk(f->part[i].disk);
++		put_disk(f->part[i].disk);
++	}
++	if (f->wr_enabled) {
++		device_remove_file(dev, &dev_attr_sync);
++		rkftl_close(f, true);
++	}
++err_tags:
++	blk_mq_free_tag_set(&f->tag_set);
++err_free:
++	mutex_lock(&f->lock);
++	nfc_hynix_reset_levels(f);
++	mutex_unlock(&f->lock);
++	rkftl_free(f);
++	return ret;
++}
++
++static void rkftl_remove(struct platform_device *pdev)
++{
++	struct rkftl *f = platform_get_drvdata(pdev);
++	unsigned int i;
++
++	debugfs_remove_recursive(f->dbg_dir);
++	if (f->wr_enabled)
++		device_remove_file(f->dev, &dev_attr_sync);
++	for (i = 0; i < f->nparts; i++) {
++		del_gendisk(f->part[i].disk);
++		put_disk(f->part[i].disk);
++	}
++	rkftl_close(f, true);
++	mutex_lock(&f->lock);
++	nfc_hynix_reset_levels(f);
++	mutex_unlock(&f->lock);
++	blk_mq_free_tag_set(&f->tag_set);
++	dev_info(f->dev, "reads with errors %llu, recovered %llu, max corrected bits %llu, NFC stalls %llu reading and %llu writing\n",
++		 f->n_read_err, f->n_retry_ok, f->n_corr_max, f->n_stall, f->n_stall_wr);
++	rkftl_free(f);
++}
++
++/* restart and shutdown: save the tables (orig: rknand_buffer_shutdown -> FtlClose) */
++static void rkftl_shutdown(struct platform_device *pdev)
++{
++	struct rkftl *f = platform_get_drvdata(pdev);
++
++	if (f) {
++		rkftl_close(f, true);
++		mutex_lock(&f->lock);
++		nfc_hynix_reset_levels(f);
++		mutex_unlock(&f->lock);
++	}
++}
++
++static const struct of_device_id rkftl_of_match[] = {
++	{ .compatible = "rockchip,rk2928-nfc" },	/* NFC of the RK3066/RK3188 */
++	{ }
++};
++MODULE_DEVICE_TABLE(of, rkftl_of_match);
++
++static struct platform_driver rkftl_driver = {
++	.probe = rkftl_probe,
++	.remove = rkftl_remove,
++	.shutdown = rkftl_shutdown,
++	.driver = {
++		.name = DRV_NAME,
++		.of_match_table = rkftl_of_match,
++	},
++};
++module_platform_driver(rkftl_driver);
++
++MODULE_DESCRIPTION("Rockchip rk30xxnand 4.38 FTL (NAND of the RK3066), writing with write=1");
++MODULE_LICENSE("GPL");

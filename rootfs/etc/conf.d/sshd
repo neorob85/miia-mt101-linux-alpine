@@ -1,0 +1,3 @@
+# only the ed25519 key, created on first boot
+key_types_to_generate="ed25519"
+rc_need="!net"

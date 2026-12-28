@@ -1,0 +1,11 @@
+# downloaded sources and build output
+/work/
+/out/
+# YOUR data: backup, SSH key. Never commit or share.
+/private/
+/tests/ftl/ftl_extracted.c
+__pycache__/
+*.img
+*.img.gz
+*.bin
+*.tar.*

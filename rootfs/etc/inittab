@@ -1,0 +1,10 @@
+::sysinit:/sbin/openrc sysinit
+::sysinit:/sbin/openrc boot
+::wait:/sbin/openrc default
+# if the system hangs for 20 s the SoC restarts
+::respawn:/sbin/watchdog -F -T 20 -t 5 /dev/watchdog0
+::respawn:/usr/local/sbin/usb-serial-shell
+::ctrlaltdel:/sbin/reboot
+::shutdown:/sbin/openrc shutdown
+# last step: detach USB cleanly, and with "reboot-to" tell the loader where to go
+::shutdown:/usr/local/sbin/last-step

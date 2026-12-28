@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: neorob85 <15906470+neorob85@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 23:31:51 +0100
+Subject: [PATCH 02/11] drm/rockchip: rgb: dither down for 6 bpc panel-dpi
+ panels
+
+The panel of the Miia MT-101 has 18 bits on a 24-bit bus. Read "bpc" from
+the panel node and let the VOP dither, like the vendor kernel.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/gpu/drm/panel/panel-simple.c    | 2 ++
+ drivers/gpu/drm/rockchip/rockchip_rgb.c | 2 ++
+ 2 files changed, 4 insertions(+)
+
+diff --git a/drivers/gpu/drm/panel/panel-simple.c b/drivers/gpu/drm/panel/panel-simple.c
+index c09bf3db5..0fa6c1a13 100644
+--- a/drivers/gpu/drm/panel/panel-simple.c
++++ b/drivers/gpu/drm/panel/panel-simple.c
+@@ -469,6 +469,8 @@ static struct panel_desc *panel_dpi_probe(struct device *dev)
+ 
+ 	of_property_read_u32(np, "width-mm", &desc->size.width);
+ 	of_property_read_u32(np, "height-mm", &desc->size.height);
++	/* panel wired with fewer than 8 bits per colour: lets the encoder dither */
++	of_property_read_u32(np, "bpc", &desc->bpc);
+ 
+ 	/* Extract bus_flags from display_timing */
+ 	bus_flags = 0;
+diff --git a/drivers/gpu/drm/rockchip/rockchip_rgb.c b/drivers/gpu/drm/rockchip/rockchip_rgb.c
+index add3123e5..a7d17b32d 100644
+--- a/drivers/gpu/drm/rockchip/rockchip_rgb.c
++++ b/drivers/gpu/drm/rockchip/rockchip_rgb.c
+@@ -61,6 +61,8 @@ rockchip_rgb_encoder_atomic_check(struct drm_encoder *encoder,
+ 	}
+ 
+ 	s->output_type = DRM_MODE_CONNECTOR_LVDS;
++	/* 6 bpc panel on the 24-bit bus: dither down to RGB666 in the VOP */
++	s->output_bpc = info->bpc;
+ 
+ 	return 0;
+ }

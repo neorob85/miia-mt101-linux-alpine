@@ -1,0 +1,9 @@
+#!/bin/sh
+# Last action of the shutdown (inittab). Detaching USB lets the PC see the loader right away.
+for G in /sys/kernel/config/usb_gadget/*/UDC; do [ -n "$(cat "$G" 2>/dev/null)" ] && echo "" > "$G"; done 2>/dev/null
+sync; sleep 1
+if [ -s /run/reboot-mode ]; then
+	killall -q watchdog; sleep 0.5
+	exec /usr/local/sbin/reboot-mode "$(cat /run/reboot-mode)"
+fi
+exit 0

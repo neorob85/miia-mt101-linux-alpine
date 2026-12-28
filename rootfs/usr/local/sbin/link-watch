@@ -1,0 +1,44 @@
+#!/bin/sh
+# Every 30 s. With a weak signal the RTL8723AU sometimes stops transmitting: after 2 minutes without
+# an answer from the router, from the lightest remedy to the heaviest:
+#   1. wlan0 off and on (usually enough)   2. chip detached and attached again
+#   3. restart of the tablet, at most once every 6 hours
+# USB gadget "not attached" for a minute with the cable in: it is connected again.
+log() { logger -t link-watch "$*"; echo "link-watch: $*" > /dev/kmsg; }
+wifi_ok() {
+	r=$(ip -4 route show default dev wlan0 2>/dev/null | awk '{print $3; exit}')
+	[ -n "$r" ] && ping -c 2 -W 3 "$r" >/dev/null 2>&1
+}
+known() { ls /var/lib/iwd/*.psk /var/lib/iwd/*.open /var/lib/iwd/*.8021x 2>/dev/null | grep -q .; }
+back() { i=0; while [ $i -lt "$1" ]; do sleep 5; i=$((i + 5)); wifi_ok && return 0; done; return 1; }
+G=/sys/kernel/config/usb_gadget/g1
+mountpoint -q /sys/kernel/config || mount -t configfs configfs /sys/kernel/config
+n=0; w=0; seen=0
+while sleep 30; do
+	if pidof iwd >/dev/null && known; then
+		if wifi_ok; then w=0; seen=1; else w=$((w + 1)); fi
+		if [ $w -ge 4 ]; then
+			w=0
+			log "Wi-Fi stuck: wlan0 off and on"
+			ip link set wlan0 down; sleep 2; ip link set wlan0 up
+			back 60 && { log "Wi-Fi is back"; continue; }
+			D=$(grep -l 0724 /sys/bus/usb/devices/*/idProduct 2>/dev/null | head -n1); D=${D%/idProduct}
+			if [ -n "$D" ]; then
+				log "Wi-Fi still stuck: chip detached and attached again"
+				rc-service iwd stop >/dev/null 2>&1
+				echo 0 > "$D/authorized"; sleep 2; echo 1 > "$D/authorized"; sleep 5
+				rc-service iwd start >/dev/null 2>&1
+				back 90 && { log "Wi-Fi is back"; continue; }
+			fi
+			# only if the Wi-Fi did work since the start (router off or wrong password: no restarts)
+			if [ $seen = 1 ] && [ "$(cut -d. -f1 /proc/uptime)" -gt 21600 ]; then
+				log "Wi-Fi does not come back: restarting"; reboot; exit 0
+			fi
+		fi
+	fi
+	if [ "$(cat /sys/class/udc/*/state 2>/dev/null)" = "not attached" ]; then n=$((n + 1)); else n=0; fi
+	if [ $n = 2 ]; then
+		U=$(cat $G/UDC); echo "" > $G/UDC; sleep 2; echo "$U" > $G/UDC; sleep 1
+		ip addr add 172.16.42.1/24 dev usb0 2>/dev/null; ip link set usb0 up
+	fi
+done

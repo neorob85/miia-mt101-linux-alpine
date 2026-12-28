@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: neorob85 <15906470+neorob85@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 23:31:56 +0100
+Subject: [PATCH 11/11] wifi: rtl8xxxu: rtl8723a: give the single antenna to
+ Wi-Fi
+
+With one antenna shared with Bluetooth (efuse 0x2e[0]) the value 0x210 in
+register 0x860 gives it to Bluetooth, and Wi-Fi hears only the leakage. The
+vendor driver writes 0x110 when the antenna belongs to Wi-Fi.
+
+Miia MT-101, same position: from -86 to -61 dBm. Bluetooth loses about 20 dB.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/net/wireless/realtek/rtl8xxxu/core.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/drivers/net/wireless/realtek/rtl8xxxu/core.c b/drivers/net/wireless/realtek/rtl8xxxu/core.c
+index 2d4406f71..957e7c292 100644
+--- a/drivers/net/wireless/realtek/rtl8xxxu/core.c
++++ b/drivers/net/wireless/realtek/rtl8xxxu/core.c
+@@ -4067,6 +4067,15 @@ static int rtl8xxxu_init_device(struct ieee80211_hw *hw)
+ 	    priv->rtl_chip != RTL8710B && priv->rtl_chip != RTL8192F)
+ 		rtl8xxxu_write32(priv, REG_FPGA0_XA_RF_INT_OE, 0x66f60210);
+ 
++	/*
++	 * RTL8723A with a single antenna shared with Bluetooth (efuse 0x2e[0]):
++	 * the value above gives it to Bluetooth and Wi-Fi hears only the leakage,
++	 * about 25 dB less. The vendor driver switches it to Wi-Fi with 0x110.
++	 */
++	if (priv->rtl_chip == RTL8723A && priv->has_bluetooth &&
++	    (priv->efuse_wifi.efuse8723.rf_option_4 & BIT(0)))
++		rtl8xxxu_write32(priv, REG_FPGA0_XA_RF_INT_OE, 0x66f60110);
++
+ 	if (!macpower) {
+ 		/*
+ 		 * Set TX buffer boundary

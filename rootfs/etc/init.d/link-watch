@@ -1,0 +1,8 @@
+#!/sbin/openrc-run
+name="link-watch"
+description="Unblocks the Wi-Fi chip and the USB gadget when they get stuck"
+command="/usr/local/sbin/link-watch"
+supervisor="supervise-daemon"
+respawn_delay=5
+respawn_max=0
+depend() { after iwd networking; }

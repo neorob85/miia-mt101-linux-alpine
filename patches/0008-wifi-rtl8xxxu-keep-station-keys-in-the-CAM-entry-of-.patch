@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: neorob85 <15906470+neorob85@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 23:31:54 +0100
+Subject: [PATCH 08/11] wifi: rtl8xxxu: keep station keys in the CAM entry of
+ their index
+
+iwd installs the group key before the pairwise key. The group key took entry
+0, and unicast frames were encrypted with the wrong key: no DHCP answer after
+a successful handshake.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/net/wireless/realtek/rtl8xxxu/core.c  | 27 ++++++++++++++++---
+ .../net/wireless/realtek/rtl8xxxu/rtl8xxxu.h  |  2 ++
+ 2 files changed, 26 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/net/wireless/realtek/rtl8xxxu/core.c b/drivers/net/wireless/realtek/rtl8xxxu/core.c
+index 4f4bda3e0..2d4406f71 100644
+--- a/drivers/net/wireless/realtek/rtl8xxxu/core.c
++++ b/drivers/net/wireless/realtek/rtl8xxxu/core.c
+@@ -7026,9 +7026,23 @@ static int rtl8xxxu_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 
+ 	switch (cmd) {
+ 	case SET_KEY:
+-
+-		retval = rtl8xxxu_get_free_sec_cam(hw);
+-		if (retval < 0)
++		/*
++		 * With SEC_CFG_*_USE_DEFKEY the hardware looks up the key for a frame
++		 * in the CAM entry matching its key index. In station mode keep each
++		 * key in that entry: iwd installs the group key (index 1 or 2) before
++		 * the pairwise key (index 0), the group key then took entry 0 and
++		 * unicast frames were encrypted and decrypted with the wrong key (no
++		 * DHCP reply after a successful handshake). On rekeying the new key
++		 * is set before the old one with the same index is removed: it
++		 * replaces the old key in its entry, and the later DISABLE_KEY of the
++		 * old key leaves the entry alone (cam_key[]).
++		 */
++		if (vif->type == NL80211_IFTYPE_STATION &&
++		    key->keyidx < priv->fops->max_sec_cam_num)
++			retval = key->keyidx;
++		else
++			retval = rtl8xxxu_get_free_sec_cam(hw);
++		if (retval < 0 || retval >= priv->fops->max_sec_cam_num)
+ 			return -EOPNOTSUPP;
+ 
+ 		key->hw_key_idx = retval;
+@@ -7039,9 +7053,16 @@ static int rtl8xxxu_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 		key->flags |= IEEE80211_KEY_FLAG_GENERATE_IV;
+ 		rtl8xxxu_cam_write(priv, key, mac_addr);
+ 		set_bit(key->hw_key_idx, priv->cam_map);
++		priv->cam_key[key->hw_key_idx] = key;
+ 		retval = 0;
+ 		break;
+ 	case DISABLE_KEY:
++		if (priv->cam_key[key->hw_key_idx] != key) {
++			/* entry already reused by a newer key with the same index */
++			retval = 0;
++			break;
++		}
++		priv->cam_key[key->hw_key_idx] = NULL;
+ 		rtl8xxxu_write32(priv, REG_CAM_WRITE, 0x00000000);
+ 		val32 = CAM_CMD_POLLING | CAM_CMD_WRITE |
+ 			key->hw_key_idx << CAM_CMD_KEY_SHIFT;
+diff --git a/drivers/net/wireless/realtek/rtl8xxxu/rtl8xxxu.h b/drivers/net/wireless/realtek/rtl8xxxu/rtl8xxxu.h
+index eeb18eb0e..f3977e179 100644
+--- a/drivers/net/wireless/realtek/rtl8xxxu/rtl8xxxu.h
++++ b/drivers/net/wireless/realtek/rtl8xxxu/rtl8xxxu.h
+@@ -1929,6 +1929,8 @@ struct rtl8xxxu_priv {
+ 	struct led_classdev led_cdev;
+ 	DECLARE_BITMAP(mac_id_map, RTL8XXXU_MAX_MAC_ID_NUM);
+ 	DECLARE_BITMAP(cam_map, RTL8XXXU_MAX_SEC_CAM_NUM);
++	/* key currently stored in each CAM entry (rekeying replaces in place) */
++	struct ieee80211_key_conf *cam_key[RTL8XXXU_MAX_SEC_CAM_NUM];
+ };
+ 
+ DECLARE_EWMA(rssi, 10, 16);

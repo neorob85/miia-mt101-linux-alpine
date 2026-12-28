@@ -1,0 +1,10 @@
+# 512 MiB of compressed swap in RAM; nothing is swapped to the NAND
+load_on_start="yes"
+unload_on_stop="yes"
+num_devices="1"
+type0="swap"
+flag0="100"
+size0="512"
+maxs0="1"
+algo0="lzo-rle"
+labl0="zram_swap"

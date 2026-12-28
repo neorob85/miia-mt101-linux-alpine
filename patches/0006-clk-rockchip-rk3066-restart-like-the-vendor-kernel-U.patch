@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: neorob85 <15906470+neorob85@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 23:31:53 +0100
+Subject: [PATCH 06/11] clk: rockchip: rk3066: restart like the vendor kernel,
+ USB PHYs powered
+
+The first global reset also resets the GPIOs, power hold included: the board
+hangs or turns off. Use the second one, and turn the USB PHYs on again, or
+the loader never shows up on USB.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/clk/rockchip/clk-rk3188.c | 65 +++++++++++++++++++++++++++++--
+ 1 file changed, 61 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/clk/rockchip/clk-rk3188.c b/drivers/clk/rockchip/clk-rk3188.c
+index 318c8ddc8..6e31c5826 100644
+--- a/drivers/clk/rockchip/clk-rk3188.c
++++ b/drivers/clk/rockchip/clk-rk3188.c
+@@ -6,6 +6,7 @@
+ 
+ #include <linux/clk.h>
+ #include <linux/clk-provider.h>
++#include <linux/delay.h>
+ #include <linux/io.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+@@ -757,8 +758,54 @@ static const char *const rk3188_critical_clocks[] __initconst = {
+ 	"sclk_mac_lbtest",
+ };
+ 
++#define RK3066_GRF_SOC_CON0		0x150
++#define RK3066_GRF_SOC_CON0_REMAP	BIT(12)
++#define RK3066_GRF_UOC0_CON0		0x17c
++#define RK3066_GRF_UOC1_CON0		0x188
++#define RK3066_GRF_UOC_SIDDQ		BIT(13)
++#define RK2928_GLB_SRST_SND		0x104
++
++static void __iomem *rk3066a_cru_base;
++static void __iomem *rk3066a_grf_base;
++
++/*
++ * Restart the RK3066 the way the vendor kernel (rk30_arch_reset) does. The
++ * loader leaves GRF_SOC_CON0.remap set (SRAM mapped at 0) and the "first"
++ * global reset also resets GRF and GPIOs, dropping the power-hold GPIO: the
++ * board then hangs or switches off. So: clear remap (boot from the bootrom),
++ * put the PLLs in slow mode and use the "second" global reset, that keeps
++ * GRF and GPIO state.
++ */
++static void rk3066a_restart(void)
++{
++	if (rk3066a_grf_base) {
++		writel(HIWORD_UPDATE(0, RK3066_GRF_SOC_CON0_REMAP, 0),
++		       rk3066a_grf_base + RK3066_GRF_SOC_CON0);
++		/*
++		 * The second reset keeps the GRF: a USB PHY powered down at shutdown
++		 * (SIDDQ, phy-rockchip-usb) stays down, and the loader in rockusb mode
++		 * (or Android) never shows up on USB. Power both PHYs up again.
++		 */
++		writel(HIWORD_UPDATE(0, RK3066_GRF_UOC_SIDDQ, 0),
++		       rk3066a_grf_base + RK3066_GRF_UOC0_CON0);
++		writel(HIWORD_UPDATE(0, RK3066_GRF_UOC_SIDDQ, 0),
++		       rk3066a_grf_base + RK3066_GRF_UOC1_CON0);
++	}
++	/* and ungate the PHY and OTG controller clocks, in case the CRU keeps them */
++	writel(HIWORD_UPDATE(0, BIT(5) | BIT(6), 0), rk3066a_cru_base + RK2928_CLKGATE_CON(1));
++	writel(HIWORD_UPDATE(0, BIT(13) | BIT(14), 0), rk3066a_cru_base + RK2928_CLKGATE_CON(5));
++	udelay(100);
++	writel(0x33030000, rk3066a_cru_base + RK2928_MODE_CON);
++	dsb(sy);
++	writel(0xeca8, rk3066a_cru_base + RK2928_GLB_SRST_SND);
++	dsb(sy);
++	mdelay(10);
++	/* still here: rockchip_restart_notify() falls back to the first reset */
++}
++
+ static struct rockchip_clk_provider *__init rk3188_common_clk_init(struct device_node *np,
+-								   unsigned long soc_nr_clks)
++								   unsigned long soc_nr_clks,
++								   void (*restart)(void))
+ {
+ 	struct rockchip_clk_provider *ctx;
+ 	unsigned long common_nr_clks;
+@@ -785,7 +832,7 @@ static struct rockchip_clk_provider *__init rk3188_common_clk_init(struct device
+ 	rockchip_register_softrst(np, 9, reg_base + RK2928_SOFTRST_CON(0),
+ 				  ROCKCHIP_SOFTRST_HIWORD_MASK);
+ 
+-	rockchip_register_restart_notifier(ctx, RK2928_GLB_SRST_FST, NULL);
++	rockchip_register_restart_notifier(ctx, RK2928_GLB_SRST_FST, restart);
+ 
+ 	return ctx;
+ }
+@@ -793,14 +840,24 @@ static struct rockchip_clk_provider *__init rk3188_common_clk_init(struct device
+ static void __init rk3066a_clk_init(struct device_node *np)
+ {
+ 	struct rockchip_clk_provider *ctx;
++	struct device_node *grf;
+ 	unsigned long soc_nr_clks;
+ 
+ 	soc_nr_clks = rockchip_clk_find_max_clk_id(rk3066a_clk_branches,
+ 						   ARRAY_SIZE(rk3066a_clk_branches)) + 1;
+-	ctx = rk3188_common_clk_init(np, soc_nr_clks);
++	ctx = rk3188_common_clk_init(np, soc_nr_clks, rk3066a_restart);
+ 	if (IS_ERR(ctx))
+ 		return;
+ 
++	rk3066a_cru_base = ctx->reg_base;
++	grf = of_parse_phandle(np, "rockchip,grf", 0);
++	if (grf) {
++		rk3066a_grf_base = of_iomap(grf, 0);
++		of_node_put(grf);
++	}
++	if (!rk3066a_grf_base)
++		pr_warn("%s: no grf, restart may hang\n", __func__);
++
+ 	rockchip_clk_register_plls(ctx, rk3066_pll_clks,
+ 				   ARRAY_SIZE(rk3066_pll_clks),
+ 				   RK3066_GRF_SOC_STATUS);
+@@ -826,7 +883,7 @@ static void __init rk3188a_clk_init(struct device_node *np)
+ 
+ 	soc_nr_clks = rockchip_clk_find_max_clk_id(rk3188_clk_branches,
+ 						   ARRAY_SIZE(rk3188_clk_branches)) + 1;
+-	ctx = rk3188_common_clk_init(np, soc_nr_clks);
++	ctx = rk3188_common_clk_init(np, soc_nr_clks, NULL);
+ 	if (IS_ERR(ctx))
+ 		return;
+ 

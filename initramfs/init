@@ -1,0 +1,85 @@
+#!/bin/sh
+# Initramfs of the Miia MT-101 (boot partition).
+# 1. USB: network 172.16.42.1 and serial port (they stay on in Alpine too)
+# 2. NAND: rk30_ftl driver, with writing enabled
+# 3. checks and starts the ext4 file system "alpine" in the partition "user"
+# 4. if something is wrong: rescue mode, root shell on the USB cable (telnet, port 5000, serial).
+#    scripts/install-alpine.sh installs the system from there. Rescue mode can also be asked for
+#    with "reboot-to rescue" (file /.rescue in the system).
+# The watchdog runs all the time: if this script or the kernel hangs, the tablet restarts.
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin HOME=/ TERM=linux
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+mkdir -p /dev/pts /run /tmp /r /mnt
+mount -t devpts devpts /dev/pts
+ROOTDEV=/dev/rkftl-user
+log() { echo "mt101-init: $*" > /dev/kmsg; echo "$*" > /dev/tty1 2>/dev/null; }
+log "started, kernel $(uname -r)"
+watchdog -T 25 -t 5 /dev/watchdog0
+
+usb() {
+	mount -t configfs configfs /sys/kernel/config
+	G=/sys/kernel/config/usb_gadget/g1
+	mkdir -p $G/strings/0x409 $G/configs/c.1/strings/0x409 $G/functions/ncm.usb0 $G/functions/acm.0
+	echo 0x1d6b > $G/idVendor; echo 0x0104 > $G/idProduct
+	echo Miia > $G/strings/0x409/manufacturer
+	echo "MT-101 Alpine" > $G/strings/0x409/product
+	echo mt101 > $G/strings/0x409/serialnumber
+	echo "network + serial" > $G/configs/c.1/strings/0x409/configuration
+	echo 02:31:01:00:00:01 > $G/functions/ncm.usb0/dev_addr
+	echo 02:31:01:00:00:02 > $G/functions/ncm.usb0/host_addr
+	ln -s $G/functions/ncm.usb0 $G/configs/c.1/
+	ln -s $G/functions/acm.0 $G/configs/c.1/
+	i=0; U=
+	while [ $i -lt 25 ]; do
+		U=$(ls /sys/class/udc 2>/dev/null | head -n1); [ -n "$U" ] && break
+		sleep 0.2; i=$((i + 1))
+	done
+	[ -n "$U" ] && echo "$U" > $G/UDC && log "USB ready on $U"
+}
+usb || log "USB not set up"
+
+rescue() {
+	log "RESCUE MODE: $*"
+	log "USB cable to a PC, then: telnet 172.16.42.1"
+	ip link set lo up
+	ip addr add 172.16.42.1/24 dev usb0; ip link set usb0 up
+	udhcpd -S /etc/udhcpd.conf
+	telnetd -b 172.16.42.1 -l /bin/sh
+	# commands from the PC: echo 'command' | nc -N 172.16.42.1 5000
+	tcpsvd 172.16.42.1 5000 /bin/sh -c 'exec /bin/sh 2>&1' &
+	while :; do getty -n -l /bin/sh 115200 ttyGS0 vt100; sleep 2; done
+}
+
+# --- NAND. After the loader, the recovery or a power cut the tables are rebuilt (about 10 s)
+wait_dev() { i=0; while [ ! -b $ROOTDEV ]; do i=$((i + 1)); [ $i -le 200 ] || return 1; sleep 0.1; done; }
+insmod /lib/rk30_ftl.ko write=1
+if ! wait_dev; then
+	log "NAND: trying again, read-only"
+	rmmod rk30_ftl; insmod /lib/rk30_ftl.ko force=1
+	wait_dev || rescue "the NAND driver does not start (see dmesg)"
+fi
+
+# --- file system
+blkid $ROOTDEV | grep -q 'LABEL="alpine"' || rescue "Alpine is not installed"
+if [ "$(cat /sys/class/block/rkftl-user/ro)" = 1 ]; then
+	# the driver refuses to write: the system still starts, changes stay in RAM
+	log "NAND READ-ONLY: changes will be lost at restart"
+	mount -t ext4 -o ro,noload $ROOTDEV /mnt || rescue "cannot mount $ROOTDEV read-only"
+	mkdir -p /over; mount -t tmpfs tmpfs /over; mkdir /over/up /over/work
+	mount -t overlay -o lowerdir=/mnt,upperdir=/over/up,workdir=/over/work overlay /r || rescue "overlay"
+else
+	e2fsck -p $ROOTDEV > /run/e2fsck.log 2>&1; e=$?
+	log "e2fsck: $(tail -n 1 /run/e2fsck.log)"
+	[ $e -lt 4 ] || rescue "the file system needs a manual repair: e2fsck -f $ROOTDEV"
+	mount -t ext4 -o noatime,commit=30 $ROOTDEV /r || rescue "cannot mount $ROOTDEV"
+	if [ -e /r/.rescue ]; then rm -f /r/.rescue; umount /r; rescue "requested with reboot-to rescue"; fi
+fi
+[ -x /r/sbin/init ] || [ -L /r/sbin/init ] || { umount /r; rescue "no /sbin/init"; }
+
+log "starting Alpine from $ROOTDEV"
+killall watchdog; sleep 0.2		# it stops cleanly; Alpine starts its own
+umount /dev/pts; umount /sys/kernel/config
+mount --move /proc /r/proc; mount --move /sys /r/sys; mount --move /dev /r/dev
+exec switch_root /r /sbin/init

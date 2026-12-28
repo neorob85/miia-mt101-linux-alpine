@@ -1,0 +1,805 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: neorob85 <15906470+neorob85@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 23:31:51 +0100
+Subject: [PATCH 03/11] ARM: dts: rockchip: add Miia MT-101 tablet
+
+10.1" tablet of 2013 with RK3066A (board ZED ZM1003-MB V1.6): display,
+backlight, touch, keys, USB, Wi-Fi power, battery and charger, temperature,
+sound, accelerometer, GPU and NAND.
+
+The battery tables (54 points, on battery and while charging) are those of
+the vendor kernel. The charger pins need their pull-ups: without them the
+charger is always reported as connected.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ arch/arm/boot/dts/rockchip/Makefile           |   1 +
+ .../boot/dts/rockchip/rk3066a-miia-mt101.dts  | 767 ++++++++++++++++++
+ 2 files changed, 768 insertions(+)
+ create mode 100644 arch/arm/boot/dts/rockchip/rk3066a-miia-mt101.dts
+
+diff --git a/arch/arm/boot/dts/rockchip/Makefile b/arch/arm/boot/dts/rockchip/Makefile
+index d0154fd7f..f12d9644c 100644
+--- a/arch/arm/boot/dts/rockchip/Makefile
++++ b/arch/arm/boot/dts/rockchip/Makefile
+@@ -10,6 +10,7 @@ dtb-$(CONFIG_ARCH_ROCKCHIP) += \
+ 	rk3036-evb.dtb \
+ 	rk3036-kylin.dtb \
+ 	rk3066a-bqcurie2.dtb \
++	rk3066a-miia-mt101.dtb \
+ 	rk3066a-marsboard.dtb \
+ 	rk3066a-mk808.dtb \
+ 	rk3066a-rayeager.dtb \
+diff --git a/arch/arm/boot/dts/rockchip/rk3066a-miia-mt101.dts b/arch/arm/boot/dts/rockchip/rk3066a-miia-mt101.dts
+new file mode 100644
+index 000000000..7041bf4c6
+--- /dev/null
++++ b/arch/arm/boot/dts/rockchip/rk3066a-miia-mt101.dts
+@@ -0,0 +1,767 @@
++// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
++/*
++ * Miia MT-101 (board ZED ZM1003-MB V1.6), 10.1" tablet with RK3066A, 2013.
++ *
++ * All the board data come from the tablet running its original Android firmware (kernel 3.0.8+):
++ * registers read from /dev/mem (GPIO, PWM, LCDC, CRU), symbols and disassembly of the kernel
++ * (board file: rk_fb_io_*, rk29_backlight_io_*, extern_usb_wifi_power, rk30_pm_power_off,
++ * platform_data of the touch screen and of the PWM regulator).
++ * GPIO numbers of the original kernel: 160 = GPIO0_A0, 320 = GPIO6_A0.
++ */
++
++/dts-v1/;
++#include <dt-bindings/input/input.h>
++#include <dt-bindings/pwm/pwm.h>
++#include <dt-bindings/thermal/thermal.h>
++#include "rk3066a.dtsi"
++
++/ {
++	model = "Miia MT-101";
++	compatible = "miia,mt101", "rockchip,rk3066a";
++
++	aliases {
++		serial2 = &uart2;
++	};
++
++	chosen {
++		/*
++		 * The command line is fixed in the kernel (CONFIG_CMDLINE_FORCE): the one of the Rockchip
++		 * loader (initrd=...,0x510000, mtdparts...) is not needed. Only the memory is taken from
++		 * the loader's ATAGs (CONFIG_ARM_ATAG_DTB_COMPAT).
++		 */
++		stdout-path = "serial2:115200n8";
++	};
++
++	memory@60000000 {
++		device_type = "memory";
++		reg = <0x60000000 0x40000000>;	/* 1 GB (4x Hynix H5TQ2G83CFR) */
++	};
++
++	reserved-memory {
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++
++		/*
++		 * pstore/ramoops at the top of the RAM: the kernel log survives a warm restart
++		 * (/sys/fs/pstore; from Android it can be read with /dev/mem at 0x9ff00000).
++		 */
++		ramoops@9ff00000 {
++			compatible = "ramoops";
++			reg = <0x9ff00000 0x100000>;
++			record-size = <0x20000>;
++			console-size = <0x80000>;
++			pmsg-size = <0x20000>;
++		};
++	};
++
++	/* ---- power supplies --------------------------------------------------- */
++
++	/*
++	 * SoC logic (vdd_core in the original kernel): PWM regulator on PWM3 (GPIO0_D7), 1 MHz.
++	 * Calibration of the original kernel: V = 1.4 V - duty * 0.455 V (1.0 V = 87.9 %,
++	 * 1.4 V = 0 %): PWM off or duty 0 = 1.4 V, the highest voltage.
++	 *
++	 * - FIXED voltage, 1.175 V, the one Android uses: PWM3 registers read from Android, HRC 18
++	 *   of LRC 37 = 49 % (entry 1175000 of pwm_voltage_map). At 1.1 V (66 %) the SoC stops
++	 *   before USB is up. With a 1.0-1.4 V range the driver started the PWM at duty 0: 1.4 V;
++	 * - no regulator-boot-on: the driver does not touch the PWM before setting the voltage.
++	 * Do NOT switch the pin to GPIO with a pull while waiting for the PWM: on the RK3066 the
++	 * direction of the pull is fixed for each pin; a pull-up means duty 100 % = about 0.95 V
++	 * and the SoC stops. The PWM driver switches the pin.
++	 */
++	vdd_log: regulator-vdd-log {
++		compatible = "pwm-regulator";
++		pwms = <&pwm3 0 1000 0>;
++		regulator-name = "vdd_log";
++		regulator-min-microvolt = <1175000>;
++		regulator-max-microvolt = <1175000>;
++		voltage-table = <1175000 49>;
++		regulator-always-on;
++	};
++
++	/* power hold: rk30_pm_power_off drives GPIO6_B0 to 0 to turn the tablet off */
++	poweroff {
++		compatible = "gpio-poweroff";
++		gpios = <&gpio6 RK_PB0 GPIO_ACTIVE_LOW>;
++	};
++
++	/*
++	 * USB host port (dwc2 101c0000): behind it a Genesys GL850G hub (05e3:0608) and on its
++	 * port 2 the RTL8723AU Wi-Fi (0bda:0724), as seen from Android. Android powers it with
++	 * GPIO0_A5 = 1 ("host_drv", as in dwc_otg_driver.c for DS1001B) and GPIO0_A6 in its
++	 * HOST_DRV_VBUS function (GRF 0x200080a8 = 0x5015), which the mainline dwc2 does not
++	 * drive: here both are GPIOs, high, always on (like the MK808).
++	 * Without them: "usb1-port1: connect-debounce failed".
++	 */
++	vcc_host_drv: regulator-usb-host-drv {
++		compatible = "regulator-fixed";
++		regulator-name = "vcc_host_drv";
++		enable-active-high;
++		gpio = <&gpio0 RK_PA5 GPIO_ACTIVE_HIGH>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&host_drv_a5>;
++		regulator-always-on;
++		regulator-boot-on;
++	};
++
++	vcc_host_vbus: regulator-usb-host-vbus {
++		compatible = "regulator-fixed";
++		regulator-name = "vcc_host_vbus";
++		enable-active-high;
++		gpio = <&gpio0 RK_PA6 GPIO_ACTIVE_HIGH>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&host_drv_a6>;
++		startup-delay-us = <100000>;
++		regulator-always-on;
++		regulator-boot-on;
++	};
++
++	/* RTL8723AU USB Wi-Fi: extern_usb_wifi_power, GPIO4_D5 active low */
++	vcc_wifi: regulator-vcc-wifi {
++		compatible = "regulator-fixed";
++		regulator-name = "vcc_wifi";
++		gpio = <&gpio4 RK_PD5 GPIO_ACTIVE_LOW>;
++		regulator-always-on;
++		regulator-boot-on;
++	};
++
++	/*
++	 * Display, sequence of rk_fb_io_enable: GPIO4_D6 = 1, GPIO4_D1 = 1 (LCD_EN),
++	 * GPIO6_B4 = 0, 200 ms, GPIO0_C6 = 1 (LVDS_EN, MS90C385B converter).
++	 * Always on: only the backlight is switched off to blank the screen.
++	 */
++	vcc_lcd: regulator-vcc-lcd {
++		compatible = "regulator-fixed";
++		regulator-name = "vcc_lcd";
++		gpio = <&gpio4 RK_PD6 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		regulator-always-on;
++		regulator-boot-on;
++	};
++
++	vcc_lcd_sw: regulator-vcc-lcd-sw {
++		compatible = "regulator-fixed";
++		regulator-name = "vcc_lcd_sw";
++		gpio = <&gpio6 RK_PB4 GPIO_ACTIVE_LOW>;
++		vin-supply = <&vcc_lcd>;
++		regulator-always-on;
++		regulator-boot-on;
++	};
++
++	vcc_lvds: regulator-vcc-lvds {
++		compatible = "regulator-fixed";
++		regulator-name = "vcc_lvds";
++		gpio = <&gpio0 RK_PC6 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		startup-delay-us = <200000>;
++		vin-supply = <&vcc_lcd_sw>;
++		regulator-always-on;
++		regulator-boot-on;
++	};
++
++	/* backlight: power GPIO4_D7, enable GPIO6_B3, PWM2 at 1 kHz */
++	vcc_bl: regulator-vcc-bl {
++		compatible = "regulator-fixed";
++		regulator-name = "vcc_bl";
++		gpio = <&gpio4 RK_PD7 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		regulator-boot-on;	/* turned on by the loader: no flicker at boot */
++	};
++
++	backlight: backlight {
++		compatible = "pwm-backlight";
++		pwms = <&pwm2 0 1000000 0>;
++		power-supply = <&vcc_bl>;
++		enable-gpios = <&gpio6 RK_PB3 GPIO_ACTIVE_HIGH>;
++		/*
++		 * The LED circuit is inverted (high duty = dark screen) and the PWM v1 of the RK3066
++		 * cannot invert the polarity: the table is inverted instead. Level 0 = really off
++		 * (pwm_bl removes enable and power).
++		 */
++		brightness-levels = <255 0>;
++		num-interpolated-steps = <255>;
++		default-brightness-level = <128>;
++	};
++
++	panel: panel {
++		/*
++		 * 1024x600 panel (label H-H101D-27I) behind the MS90C385B RGB->LVDS converter.
++		 * Timings read from LCDC0 as programmed by the original kernel: htotal 1344 (sync 10,
++		 * back 170, front 140), vtotal 635 (sync 1, back 24, front 10), negative syncs. The
++		 * original uses 66.5 MHz (78 Hz); here 51.2 MHz.
++		 */
++		compatible = "panel-dpi";
++		power-supply = <&vcc_lvds>;
++		enable-gpios = <&gpio4 RK_PD1 GPIO_ACTIVE_HIGH>;
++		backlight = <&backlight>;
++		bpc = <6>;	/* 18 bits: the VOP dithers 888->666 like the original */
++		width-mm = <222>;
++		height-mm = <125>;
++
++		panel-timing {
++			clock-frequency = <40800000 51200000 67200000>;
++			hactive = <1024>;
++			vactive = <600>;
++			hfront-porch = <140>;
++			hsync-len = <10>;
++			hback-porch = <170>;
++			vfront-porch = <10>;
++			vsync-len = <1>;
++			vback-porch = <24>;
++			hsync-active = <0>;
++			vsync-active = <0>;
++			de-active = <1>;
++			pixelclk-active = <1>;
++		};
++
++		port {
++			panel_in_vop0: endpoint {
++				remote-endpoint = <&vop0_out_panel>;
++			};
++		};
++	};
++
++	gpio-keys {
++		compatible = "gpio-keys";
++		autorepeat;
++		pinctrl-names = "default";
++		pinctrl-0 = <&key_pins>;
++
++		key-power {
++			gpios = <&gpio6 RK_PA2 GPIO_ACTIVE_LOW>;	/* "play", IRQ 322 */
++			linux,code = <KEY_POWER>;
++			label = "Power";
++			wakeup-source;
++			debounce-interval = <100>;
++		};
++
++		key-volume-down {
++			gpios = <&gpio4 RK_PC5 GPIO_ACTIVE_LOW>;	/* "vol-", IRQ 309 */
++			linux,code = <KEY_VOLUMEDOWN>;
++			label = "Volume Down";
++			debounce-interval = <100>;
++		};
++	};
++
++	/*
++	 * ---- battery and charger (data from the original kernel) ----
++	 * rk30_adc_battery_platform_data: dc_det GPIO6_A5 active low, batt_low GPIO6_A0 active
++	 * low, charge_ok GPIO6_A6 active high. Voltage on channel 0 of the SARADC, 2.5 V
++	 * reference, 200k/200k divider (rk30_adc_battery_voltage_samples:
++	 * mV = adc * 1000000 / 204800 = adc * 5000 / 1024).
++	 */
++	vref_saradc: regulator-vref-saradc {
++		compatible = "regulator-fixed";
++		regulator-name = "vref_saradc";
++		regulator-min-microvolt = <2500000>;
++		regulator-max-microvolt = <2500000>;
++	};
++
++	batt_div: voltage-divider-batt {
++		compatible = "voltage-divider";
++		io-channels = <&saradc 0>;
++		#io-channel-cells = <0>;
++		output-ohms = <200000>;
++		full-ohms = <400000>;
++	};
++
++	ac: charger {
++		compatible = "gpio-charger";
++		charger-type = "mains";
++		gpios = <&gpio6 RK_PA5 GPIO_ACTIVE_LOW>;
++		charge-status-gpios = <&gpio6 RK_PA6 GPIO_ACTIVE_LOW>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&dc_det &charge_ok>;
++	};
++
++	battery: battery {
++		compatible = "adc-battery";
++		io-channels = <&batt_div>;
++		io-channel-names = "voltage";
++		/* GPIO6_A6 (charge complete) belongs to the charger: the status comes from there */
++		power-supplies = <&ac>;
++		monitored-battery = <&battery_cell>;
++		/* voltage while charging -> percentage (same table as the original kernel) */
++		charge-capacity-table =
++			<4182000 100>, <4150000 99>, <4143000 98>, <4138000 97>,
++			<4130000 95>, <4123000 93>, <4115000 91>, <4107000 89>,
++			<4099000 87>, <4091000 85>, <4083000 83>, <4076000 81>,
++			<4069000 79>, <4062000 77>, <4055000 75>, <4046000 73>,
++			<4037000 71>, <4027000 69>, <4017000 67>, <4008000 65>,
++			<3992000 63>, <3981000 61>, <3975000 59>, <3968000 57>,
++			<3962000 55>, <3952000 53>, <3940000 51>, <3930000 49>,
++			<3920000 47>, <3910000 45>, <3900000 43>, <3890000 41>,
++			<3878000 39>, <3866000 37>, <3852000 35>, <3841000 33>,
++			<3831000 31>, <3820000 29>, <3810000 27>, <3800000 25>,
++			<3790000 23>, <3780000 21>, <3770000 19>, <3760000 17>,
++			<3750000 15>, <3742000 13>, <3739000 11>, <3736000 9>,
++			<3734000 7>, <3728000 5>, <3718000 3>, <3712000 2>,
++			<3702000 1>, <3695000 0>;
++	};
++
++	/* table of rk30_adc_battery in the original kernel of the tablet (54 points), on battery */
++	battery_cell: battery-cell {
++		compatible = "simple-battery";
++		ocv-capacity-celsius = <25>;
++		ocv-capacity-table-0 =
++			<4040000 100>, <4034000 99>, <4028000 98>, <4015000 97>,
++			<4000000 95>, <3985000 93>, <3972000 91>, <3960000 89>,
++			<3948000 87>, <3936000 85>, <3924000 83>, <3912000 81>,
++			<3900000 79>, <3891000 77>, <3878000 75>, <3865000 73>,
++			<3852000 71>, <3839000 69>, <3826000 67>, <3813000 65>,
++			<3800000 63>, <3787000 61>, <3777000 59>, <3771000 57>,
++			<3765000 55>, <3759000 53>, <3752000 51>, <3745000 49>,
++			<3739000 47>, <3732000 45>, <3725000 43>, <3715000 41>,
++			<3703000 39>, <3690000 37>, <3678000 35>, <3665000 33>,
++			<3655000 31>, <3645000 29>, <3635000 27>, <3625000 25>,
++			<3610000 23>, <3590000 21>, <3570000 19>, <3550000 17>,
++			<3535000 15>, <3520000 13>, <3505000 11>, <3490000 9>,
++			<3475000 7>, <3460000 5>, <3445000 3>, <3430000 2>,
++			<3415000 1>, <3400000 0>;
++	};
++
++	/*
++	 * ---- temperature ----
++	 * The TSADC of the RK3066 is a 12-bit ADC with 2 channels; the original kernel converts
++	 * the code with a table (arch/arm/mach-rk30/tsadc.c) and limits the CPU with the higher
++	 * of the two channels. Fake 4.096 V reference: with 12 bits the "processed" IIO value is
++	 * equal to the raw code, so the table below is the original one.
++	 */
++	vref_tsadc: regulator-vref-tsadc {
++		compatible = "regulator-fixed";
++		regulator-name = "vref_tsadc";
++		regulator-min-microvolt = <4096000>;
++		regulator-max-microvolt = <4096000>;
++	};
++
++	tsadc0_thermal: thermal-sensor-0 {
++		compatible = "generic-adc-thermal";
++		#thermal-sensor-cells = <0>;
++		io-channels = <&tsadc 0>;
++		io-channel-names = "sensor-channel";
++		temperature-lookup-table = <
++			(-40000) 3800  (-35000) 3792  (-30000) 3783  (-25000) 3774
++			(-20000) 3765  (-15000) 3756  (-10000) 3747  (-5000) 3737
++			0 3728  5000 3718  10000 3708  15000 3698
++			20000 3688  25000 3678  30000 3667  35000 3656
++			40000 3645  45000 3634  50000 3623  55000 3611
++			60000 3600  65000 3588  70000 3575  75000 3563
++			80000 3550  85000 3537  90000 3524  95000 3510
++			100000 3496  105000 3482  110000 3467  115000 3452
++			120000 3437  125000 3421>;
++	};
++
++	tsadc1_thermal: thermal-sensor-1 {
++		compatible = "generic-adc-thermal";
++		#thermal-sensor-cells = <0>;
++		io-channels = <&tsadc 1>;
++		io-channel-names = "sensor-channel";
++		temperature-lookup-table = <
++			(-40000) 3800  (-35000) 3792  (-30000) 3783  (-25000) 3774
++			(-20000) 3765  (-15000) 3756  (-10000) 3747  (-5000) 3737
++			0 3728  5000 3718  10000 3708  15000 3698
++			20000 3688  25000 3678  30000 3667  35000 3656
++			40000 3645  45000 3634  50000 3623  55000 3611
++			60000 3600  65000 3588  70000 3575  75000 3563
++			80000 3550  85000 3537  90000 3524  95000 3510
++			100000 3496  105000 3482  110000 3467  115000 3452
++			120000 3437  125000 3421>;
++	};
++
++	thermal-zones {
++		/*
++		 * Android: 1416 MHz up to 50 degrees, then 1200/1008/816 MHz at 55/60/75. Here the
++		 * CPU reaches 1200 MHz: it slows down from 70 degrees and turns off at 100.
++		 */
++		soc0-thermal {
++			polling-delay-passive = <1000>;
++			polling-delay = <5000>;
++			thermal-sensors = <&tsadc0_thermal>;
++			trips {
++				soc0_hot: hot { temperature = <70000>; hysteresis = <3000>; type = "passive"; };
++				soc0_crit: crit { temperature = <100000>; hysteresis = <0>; type = "critical"; };
++			};
++			cooling-maps {
++				map0 {
++					trip = <&soc0_hot>;
++					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++			};
++		};
++
++		soc1-thermal {
++			polling-delay-passive = <1000>;
++			polling-delay = <5000>;
++			thermal-sensors = <&tsadc1_thermal>;
++			trips {
++				soc1_hot: hot { temperature = <70000>; hysteresis = <3000>; type = "passive"; };
++				soc1_crit: crit { temperature = <100000>; hysteresis = <0>; type = "critical"; };
++			};
++			cooling-maps {
++				map0 {
++					trip = <&soc1_hot>;
++					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++			};
++		};
++	};
++
++	/*
++	 * ---- audio ----
++	 * WM8960 on I2C0 0x1a, I2S0 of the RK3066 is the master (rk29_hw_params of the original
++	 * kernel: I2S format, codec slave for clock and frame, MCLK = 256 fs from the RK3066).
++	 * The speaker is on the class D amplifier of the WM8960 (SPKOUT pads), with no enable GPIO.
++	 * The generic card always gives the codec clk_id 0 (WM8960_SYSCLK_AUTO), which wants the
++	 * MCLK frequency as clock "mclk": MCLK fixed at 12.288 MHz (assigned in the codec node),
++	 * so 48 kHz and its family (8/16/32/96 kHz); ALSA resamples 44.1 kHz.
++	 */
++	sound {
++		compatible = "simple-audio-card";
++		simple-audio-card,name = "MT101";
++		simple-audio-card,format = "i2s";
++		simple-audio-card,bitclock-master = <&cpu_dai>;
++		simple-audio-card,frame-master = <&cpu_dai>;
++		simple-audio-card,widgets = "Speaker", "Ext Spk",
++					    "Headphone", "Headphone Jack";
++		simple-audio-card,routing = "Ext Spk", "SPK_LP",
++					    "Ext Spk", "SPK_LN",
++					    "Ext Spk", "SPK_RP",
++					    "Ext Spk", "SPK_RN",
++					    "Headphone Jack", "HP_L",
++					    "Headphone Jack", "HP_R";
++
++		cpu_dai: simple-audio-card,cpu {
++			sound-dai = <&i2s0>;
++		};
++
++		simple-audio-card,codec {
++			sound-dai = <&wm8960>;
++		};
++	};
++};
++
++&cpu0 {
++	cpu-supply = <&vdd_arm>;
++	#cooling-cells = <2>;
++};
++
++&cpu1 {
++	cpu-supply = <&vdd_arm>;
++};
++
++/* ---- TPS659102 PMIC on I2C1 0x2d, IRQ GPIO6_A4 ------------------------------ */
++
++&i2c1 {
++	status = "okay";
++	resets = <&cru SRST_I2C1>;	/* the controller stalls at times: see i2c-rk3x.c */
++	clock-frequency = <100000>;	/* variable pclk_cpu, see I2C0 */
++
++	tps: pmic@2d {
++		reg = <0x2d>;
++		interrupt-parent = <&gpio6>;
++		interrupts = <RK_PA4 IRQ_TYPE_LEVEL_LOW>;
++		ti,system-power-controller;
++
++		/*
++		 * The loader turns on all the outputs and they are needed: always-on WITHOUT voltage
++		 * ranges, so that the kernel does not change them. Values read from the original
++		 * kernel. Only vdd_arm (VDD1) can be changed, for cpufreq.
++		 */
++		regulators {
++			vcc_rtc: regulator@0 {
++				regulator-name = "vcc_rtc";
++				regulator-always-on;
++			};
++
++			vcc_io: regulator@1 {		/* VIO 3.3 V */
++				regulator-name = "vcc_io";
++				regulator-always-on;
++				regulator-boot-on;
++			};
++
++			/*
++			 * VDD1, vdd_cpu: Android sets it to 1.2 V. Maximum 1.2 V: the 1416 MHz OPP at 1.3 V
++			 * of the dtsi is left out, the CPU reaches 1200 MHz (1.175 V).
++			 */
++			vdd_arm: regulator@2 {
++				regulator-name = "vdd_arm";
++				regulator-min-microvolt = <1000000>;
++				regulator-max-microvolt = <1200000>;
++				regulator-always-on;
++				regulator-boot-on;
++			};
++
++			vcc_ddr: regulator@3 {		/* VDD2 1.2 V (DDR3) */
++				regulator-name = "vcc_ddr";
++				regulator-always-on;
++				regulator-boot-on;
++			};
++
++			vcc_5v: regulator@4 {		/* VDD3 5 V */
++				regulator-name = "vcc_5v";
++				regulator-always-on;
++				regulator-boot-on;
++			};
++
++			vcc18: regulator@5 {		/* VDIG1 1.8 V */
++				regulator-name = "vdig1";
++				regulator-always-on;
++				regulator-boot-on;
++			};
++
++			vdd11: regulator@6 {		/* VDIG2 1.1 V */
++				regulator-name = "vdig2";
++				regulator-always-on;
++				regulator-boot-on;
++			};
++
++			vcc25_pll: regulator@7 {	/* VPLL 2.5 V */
++				regulator-name = "vpll";
++				regulator-always-on;
++				regulator-boot-on;
++			};
++
++			vcc18_dac: regulator@8 {	/* VDAC 1.8 V */
++				regulator-name = "vdac";
++				regulator-always-on;
++				regulator-boot-on;
++			};
++
++			vcc25_aux1: regulator@9 {	/* VAUX1 2.5 V */
++				regulator-name = "vaux1";
++				regulator-always-on;
++				regulator-boot-on;
++			};
++
++			vcc33_aux2: regulator@10 {	/* VAUX2 3.3 V */
++				regulator-name = "vaux2";
++				regulator-always-on;
++				regulator-boot-on;
++			};
++
++			vcc33_aux33: regulator@11 {	/* VAUX33 3.3 V */
++				regulator-name = "vaux33";
++				regulator-always-on;
++				regulator-boot-on;
++			};
++
++			vcc28_mmc: regulator@12 {	/* VMMC 2.8 V */
++				regulator-name = "vmmc";
++				regulator-always-on;
++				regulator-boot-on;
++			};
++		};
++	};
++};
++
++/* must be included after &tps gets defined */
++#include "../tps65910.dtsi"
++
++/* ---- Solomon SSD2533 touch controller on I2C2 0x48 -------------------------- */
++
++&i2c2 {
++	status = "okay";
++	resets = <&cru SRST_I2C2>;	/* the controller stalls at times: see i2c-rk3x.c */
++	clock-frequency = <400000>;
++
++	touchscreen@48 {
++		compatible = "solomon,ssd2533";
++		reg = <0x48>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&touch_int>;
++		interrupt-parent = <&gpio4>;
++		interrupts = <RK_PC2 IRQ_TYPE_EDGE_FALLING>;	/* IRQ 306 */
++		reset-gpios = <&gpio4 RK_PD0 GPIO_ACTIVE_LOW>;	/* 312 */
++		touchscreen-size-x = <1024>;
++		touchscreen-size-y = <600>;
++		/*
++		 * Panel configuration: 70 writes <byte register data1 data2>, taken from the original
++		 * kernel (table at 0xc0b2ca58). Electrode map, voltages, filters, thresholds, scale.
++		 */
++		solomon,config = /bits/ 8 <
++			0x01 0x06 0x16 0x00  0x01 0x06 0x16 0x00  0x01 0x07 0x25 0x00  0x02 0x08 0x00 0x40
++			0x02 0x09 0x00 0x21  0x02 0x0a 0x00 0x22  0x02 0x0b 0x00 0x23  0x02 0x0c 0x00 0x24
++			0x02 0x0d 0x00 0x25  0x02 0x0e 0x00 0x26  0x02 0x0f 0x00 0x27  0x02 0x10 0x00 0x28
++			0x02 0x11 0x00 0x29  0x02 0x12 0x00 0x2a  0x02 0x13 0x00 0x4b  0x02 0x14 0x00 0x4c
++			0x02 0x15 0x00 0x4d  0x02 0x16 0x00 0x8e  0x02 0x17 0x00 0x8f  0x02 0x18 0x00 0x90
++			0x02 0x19 0x00 0x91  0x02 0x1a 0x00 0x92  0x02 0x1b 0x00 0x93  0x02 0x1c 0x00 0x94
++			0x02 0x1d 0x00 0x95  0x02 0x1e 0x00 0x96  0x01 0x1f 0x01 0x00  0x01 0xd5 0x05 0x00
++			0x01 0xd4 0x03 0x00  0x01 0xd8 0x04 0x00  0x01 0x2a 0x07 0x00  0x01 0x2c 0x01 0x00
++			0x01 0x2e 0x0b 0x00  0x01 0x2f 0x01 0x00  0x01 0x30 0x03 0x00  0x01 0x31 0x06 0x00
++			0x01 0xd7 0x04 0x00  0x01 0xdb 0x02 0x00  0x02 0x33 0x00 0x01  0x02 0x34 0x00 0x70
++			0x02 0x35 0x00 0xc0  0x02 0x36 0x00 0x16  0x01 0x37 0x00 0x00  0x01 0x38 0x00 0x00
++			0x01 0x39 0x02 0x00  0x01 0x3d 0x00 0x00  0x01 0x53 0x16 0x00  0x02 0x54 0x00 0xa0
++			0x02 0x55 0x00 0xa0  0x01 0x56 0x02 0x00  0x01 0x5b 0x0c 0x00  0x01 0x59 0x01 0x00
++			0x01 0x40 0xa0 0x00  0x01 0x44 0x01 0x00  0x01 0x8a 0x0a 0x00  0x01 0x65 0x01 0x00
++			0x02 0x66 0x6b 0xa7  0x02 0x67 0x68 0x25  0x02 0x7a 0xff 0xff  0x02 0x7b 0xc0 0x0f
++			0x01 0x8b 0x01 0x00  0x01 0xab 0xa0 0x00  0x01 0xac 0x01 0x00  0x01 0xad 0x03 0x00
++			0x01 0xae 0x0f 0x00  0x01 0xaf 0x58 0x00  0x01 0xb0 0x00 0x00  0x01 0xbb 0x55 0x00
++			0x01 0xbc 0x00 0x00  0x01 0x25 0x0f 0x00
++		>;
++	};
++};
++
++/*
++ * I2C0: WM8960 codec (0x1a) and MMA7660 accelerometer (0x4c).
++ * I2C0 and I2C1 are clocked by pclk_cpu, which follows the CPU frequency (at 312 MHz it goes below
++ * 28 MHz): at 400 kHz the I2C timings cannot be met any more ("Conflicting, min_low_div 6,
++ * max_low_div 5"). At 100 kHz there is enough margin at all frequencies.
++ */
++&i2c0 {
++	status = "okay";
++	resets = <&cru SRST_I2C0>;	/* the controller stalls at times: see i2c-rk3x.c */
++	clock-frequency = <100000>;
++
++	wm8960: audio-codec@1a {
++		compatible = "wlf,wm8960";
++		reg = <0x1a>;
++		#sound-dai-cells = <0>;
++		clocks = <&cru SCLK_I2S0>;
++		clock-names = "mclk";
++		assigned-clocks = <&cru SCLK_I2S0>;
++		assigned-clock-rates = <12288000>;
++	};
++
++	accelerometer@4c {
++		compatible = "fsl,mma7660";
++		reg = <0x4c>;
++		/* INT on GPIO4_C0 (mma7660_init_platform_hw), not used by the IIO driver */
++	};
++};
++
++&i2s0 {
++	status = "okay";
++};
++
++&saradc {
++	vref-supply = <&vref_saradc>;
++	status = "okay";
++};
++
++&tsadc {
++	vref-supply = <&vref_tsadc>;
++	status = "okay";
++};
++
++/* Mali-400 MP4 GPU (lima) */
++&gpu {
++	status = "okay";
++};
++
++/* ---- display ---------------------------------------------------------------- */
++
++&vop0 {
++	status = "okay";
++};
++
++&vop0_out {
++	vop0_out_panel: endpoint@1 {
++		reg = <1>;
++		remote-endpoint = <&panel_in_vop0>;
++	};
++};
++
++&pwm2 {
++	status = "okay";
++};
++
++&pwm3 {
++	status = "okay";
++};
++
++/* ---- USB -------------------------------------------------------------------- */
++
++&usbphy {
++	status = "okay";
++};
++
++/* the tablet's "normal" port: USB gadget towards the PC (network and console) */
++&usb_otg {
++	dr_mode = "peripheral";
++	status = "okay";
++};
++
++/* internal host: GL850G hub with the RTL8723AU Wi-Fi */
++&usb_host {
++	/*
++	 * In the dtsi the host port only has "snps,dwc2": generic parameters, the core goes to power
++	 * saving (registers read as 0, "Suspend wasn't generated") and the hub of the Wi-Fi is never
++	 * seen. With the Rockchip compatible, like the OTG port: Rockchip FIFOs, power_down = NONE,
++	 * no_clock_gating.
++	 */
++	compatible = "rockchip,rk3066-usb", "snps,dwc2";
++	status = "okay";
++};
++
++/* ---- NAND ------------------------------------------------------------------- */
++
++/*
++ * 2x Hynix H27UCG8T2ATR (64 Gbit MLC, ID ad de 94 da). They hold Android's proprietary FTL: the
++ * driver is rk30_ftl, which binds to this node and is loaded by the initramfs. Do NOT enable
++ * rockchip-nand-controller: MTD would not understand this format and could destroy it.
++ * ECC as in the original FTL: 40-bit BCH per 1 KiB ("EccBits = 40" in /proc/rknand).
++ */
++&nfc {
++	#address-cells = <1>;
++	#size-cells = <0>;
++	status = "okay";
++
++	/*
++	 * Two chips on CS0 and CS2 (not CS1): "Flash CS: Flash<0> Flash<2>" in the loader's flash
++	 * information. The loader sets up the pins.
++	 */
++	nand@0 {
++		reg = <0>, <2>;
++		label = "rk-nand";
++		nand-bus-width = <8>;
++		nand-ecc-strength = <40>;
++		nand-ecc-step-size = <1024>;
++	};
++};
++
++/* ---- pins: pulls enabled as in the original kernel (gpio_pull_updown PullEnable) ---- */
++
++&pinctrl {
++	usb-host {
++		host_drv_a5: host-drv-a5 {
++			rockchip,pins = <0 RK_PA5 RK_FUNC_GPIO &pcfg_pull_none>;
++		};
++		host_drv_a6: host-drv-a6 {
++			rockchip,pins = <0 RK_PA6 RK_FUNC_GPIO &pcfg_pull_none>;
++		};
++	};
++
++	touchscreen {
++		touch_int: touch-int {
++			rockchip,pins = <4 RK_PC2 RK_FUNC_GPIO &pcfg_pull_default>;
++		};
++	};
++
++	charger {
++		/* these need the pull-ups (as in the original kernel): without the charger they stay low */
++		dc_det: dc-det {
++			rockchip,pins = <6 RK_PA5 RK_FUNC_GPIO &pcfg_pull_default>;
++		};
++		charge_ok: charge-ok {
++			rockchip,pins = <6 RK_PA6 RK_FUNC_GPIO &pcfg_pull_default>;
++		};
++	};
++
++	keys {
++		key_pins: key-pins {
++			rockchip,pins = <6 RK_PA2 RK_FUNC_GPIO &pcfg_pull_default>,
++					<4 RK_PC5 RK_FUNC_GPIO &pcfg_pull_default>;
++		};
++	};
++};
++
++/* ---- other ------------------------------------------------------------------ */
++
++&uart2 {	/* debug console (ttyFIQ0 in the original kernel), pads on the board */
++	status = "okay";
++};
++
++&wdt {
++	status = "okay";
++};

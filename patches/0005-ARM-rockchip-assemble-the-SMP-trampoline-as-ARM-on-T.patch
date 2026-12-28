@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: neorob85 <15906470+neorob85@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 23:31:52 +0100
+Subject: [PATCH 05/11] ARM: rockchip: assemble the SMP trampoline as ARM on
+ Thumb-2 kernels
+
+The bootrom enters the trampoline in ARM state.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ arch/arm/mach-rockchip/headsmp.S | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/arch/arm/mach-rockchip/headsmp.S b/arch/arm/mach-rockchip/headsmp.S
+index 37a7ea524..3f8869436 100644
+--- a/arch/arm/mach-rockchip/headsmp.S
++++ b/arch/arm/mach-rockchip/headsmp.S
+@@ -6,6 +6,12 @@
+ #include <linux/linkage.h>
+ #include <linux/init.h>
+ 
++/*
++ * The bootrom enters this trampoline (copied to SRAM) in ARM state, also on a
++ * THUMB2_KERNEL: assemble it as ARM. "ldr pc" interworks, so the Thumb-2
++ * secondary_startup (bit 0 set in rockchip_boot_fn) is still entered correctly.
++ */
++	.arm
+ ENTRY(rockchip_secondary_trampoline)
+ 	ldr	pc, 1f
+ ENDPROC(rockchip_secondary_trampoline)

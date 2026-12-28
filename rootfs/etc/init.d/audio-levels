@@ -1,0 +1,15 @@
+#!/sbin/openrc-run
+# WM8960 codec: DAC and speaker at 0 dB, class D x1.4 (levels tested on the tablet), headphones -31 dB
+description="Sound: codec levels"
+depend() { after udev udev-trigger modules; }
+start() {
+	local c i=0
+	while [ ! -e /dev/snd/controlC0 ] && [ $i -lt 50 ]; do sleep 0.2; i=$((i + 1)); done
+	[ -e /dev/snd/controlC0 ] || { ewarn "no sound card"; return 0; }
+	ebegin "Sound levels"
+	for c in "Left Output Mixer PCM,on" "Right Output Mixer PCM,on" "Playback,255" \
+		 "Speaker,121" "Speaker AC,2" "Speaker DC,2" "Headphone,90"; do
+		timeout 10 amixer -q -c 0 sset "${c%%,*}" "${c#*,}" || ewarn "not set: $c"
+	done
+	eend 0
+}

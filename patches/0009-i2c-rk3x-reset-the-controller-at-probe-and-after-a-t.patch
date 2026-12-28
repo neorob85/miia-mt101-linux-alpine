@@ -1,0 +1,135 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: neorob85 <15906470+neorob85@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 23:31:55 +0100
+Subject: [PATCH 09/11] i2c: rk3x: reset the controller at probe and after a
+ timeout
+
+On the RK3066 (Miia MT-101) the controller sometimes stops right after the
+START condition: both lines are high and nothing more happens. No later
+transfer works until the controller is reset. It happened at every boot
+while probing the WM8960 codec.
+
+If the device tree gives the reset line, use it at probe and after a
+timeout, then repeat the transfer, up to five times.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/i2c/busses/i2c-rk3x.c | 60 +++++++++++++++++++++++++++++++++--
+ 1 file changed, 58 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/i2c/busses/i2c-rk3x.c b/drivers/i2c/busses/i2c-rk3x.c
+index fcede9f6e..62b8e1de6 100644
+--- a/drivers/i2c/busses/i2c-rk3x.c
++++ b/drivers/i2c/busses/i2c-rk3x.c
+@@ -19,6 +19,8 @@
+ #include <linux/of_irq.h>
+ #include <linux/spinlock.h>
+ #include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/reset.h>
+ #include <linux/units.h>
+ #include <linux/wait.h>
+ #include <linux/mfd/syscon.h>
+@@ -78,6 +80,7 @@ enum {
+ 
+ /* Constants */
+ #define WAIT_TIMEOUT      1000 /* ms */
++#define WAIT_TIMEOUT_RST  200 /* ms, when the controller can be reset */
+ #define DEFAULT_SCL_RATE  (100 * 1000) /* Hz */
+ 
+ /**
+@@ -202,6 +205,7 @@ struct rk3x_i2c {
+ 	struct clk *clk;
+ 	struct clk *pclk;
+ 	struct notifier_block clk_rate_nb;
++	struct reset_control *rst;
+ 	int irq;
+ 
+ 	/* Settings */
+@@ -1094,7 +1098,8 @@ static int rk3x_i2c_xfer_common(struct i2c_adapter *adap,
+ 			rk3x_i2c_start(i2c);
+ 
+ 			time_left = wait_event_timeout(i2c->wait, !i2c->busy,
+-						       msecs_to_jiffies(WAIT_TIMEOUT));
++						       msecs_to_jiffies(i2c->rst ? WAIT_TIMEOUT_RST :
++									WAIT_TIMEOUT));
+ 		} else {
+ 			disable_irq(i2c->irq);
+ 			rk3x_i2c_start(i2c);
+@@ -1133,10 +1138,54 @@ static int rk3x_i2c_xfer_common(struct i2c_adapter *adap,
+ 	return ret < 0 ? ret : num;
+ }
+ 
++/*
++ * The controller of the RK3066 sometimes stops after the START condition, with
++ * both lines high, and no STOP or later transfer revives it: only its reset does.
++ */
++static void rk3x_i2c_reset(struct rk3x_i2c *i2c)
++{
++	unsigned long flags;
++
++	if (!i2c->rst)
++		return;
++
++	spin_lock_irqsave(&i2c->lock, flags);
++	reset_control_assert(i2c->rst);
++	udelay(10);
++	reset_control_deassert(i2c->rst);
++	udelay(10);
++	i2c->state = STATE_IDLE;
++	i2c->busy = false;
++	spin_unlock_irqrestore(&i2c->lock, flags);
++
++	rk3x_i2c_adapt_div(i2c, clk_get_rate(i2c->clk));
++}
++
+ static int rk3x_i2c_xfer(struct i2c_adapter *adap,
+ 			 struct i2c_msg *msgs, int num)
+ {
+-	return rk3x_i2c_xfer_common(adap, msgs, num, false);
++	struct rk3x_i2c *i2c = (struct rk3x_i2c *)adap->algo_data;
++	int ret = rk3x_i2c_xfer_common(adap, msgs, num, false), n;
++
++	if (ret != -ETIMEDOUT || !i2c->rst)
++		return ret;
++
++	/*
++	 * The device may have been left in the middle of a byte: it does not
++	 * acknowledge until it has seen enough clock pulses, so insist a little.
++	 */
++	for (n = 1; n <= 5; n++) {
++		if (ret == -ETIMEDOUT)
++			rk3x_i2c_reset(i2c);
++		usleep_range(1000, 2000);
++		ret = rk3x_i2c_xfer_common(adap, msgs, num, false);
++		if (ret != -ETIMEDOUT && ret != -ENXIO)
++			break;
++	}
++	dev_warn_ratelimited(i2c->dev, "controller stalled (address 0x%02x): reset, attempt %d: %d\n",
++			     msgs[0].addr, min(n, 5), ret);
++
++	return ret;
+ }
+ 
+ static int rk3x_i2c_xfer_polling(struct i2c_adapter *adap,
+@@ -1340,6 +1389,11 @@ static int rk3x_i2c_probe(struct platform_device *pdev)
+ 		return dev_err_probe(&pdev->dev, PTR_ERR(i2c->pclk),
+ 				     "Can't get periph clk\n");
+ 
++	i2c->rst = devm_reset_control_get_optional_exclusive(&pdev->dev, NULL);
++	if (IS_ERR(i2c->rst))
++		return dev_err_probe(&pdev->dev, PTR_ERR(i2c->rst),
++				     "Can't get the reset\n");
++
+ 	ret = clk_prepare(i2c->clk);
+ 	if (ret < 0) {
+ 		dev_err(&pdev->dev, "Can't prepare bus clk: %d\n", ret);
+@@ -1364,6 +1418,8 @@ static int rk3x_i2c_probe(struct platform_device *pdev)
+ 		goto err_clk_notifier;
+ 	}
+ 
++	/* the boot loader used the controller, maybe the older one behind the same pins */
++	rk3x_i2c_reset(i2c);
+ 	clk_rate = clk_get_rate(i2c->clk);
+ 	rk3x_i2c_adapt_div(i2c, clk_rate);
+ 	clk_disable(i2c->clk);

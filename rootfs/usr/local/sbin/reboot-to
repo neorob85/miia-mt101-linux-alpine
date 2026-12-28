@@ -1,0 +1,13 @@
+#!/bin/sh
+# reboot-to normal|rescue|loader|recovery
+#   rescue    our initramfs, without starting Alpine (to reinstall or repair it)
+#   loader    Rockchip's USB mode, used by scripts/flash-boot.sh
+#   recovery  what is in the partition recovery (Android recovery or TWRP)
+# Plain "reboot" cannot pass the reason to the loader.
+case ${1:-} in
+	normal) ;;
+	rescue) touch /.rescue ;;
+	loader|recovery) echo "$1" > /run/reboot-mode ;;
+	*) sed -n '2,6s/^# //p' "$0" >&2; exit 2 ;;
+esac
+exec reboot

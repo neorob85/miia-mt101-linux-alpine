@@ -1,0 +1,9 @@
+#!/sbin/openrc-run
+# Keeps the battery percentage across restarts (see /usr/local/sbin/battery-level)
+name="battery-level"
+command="/usr/local/sbin/battery-level"
+supervisor="supervise-daemon"
+respawn_delay=30
+respawn_max=0
+output_logger="logger -t battery-level"
+depend() { need localmount; }

@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: neorob85 <15906470+neorob85@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 23:31:54 +0100
+Subject: [PATCH 07/11] usb: dwc2: do not enable ConIDStsChng when dr_mode is
+ host
+
+On the RK3066 the core reset itself raises this interrupt, and its handler
+resets the core again: the hub behind the port is never found.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/usb/dwc2/hcd.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/usb/dwc2/hcd.c b/drivers/usb/dwc2/hcd.c
+index 2414291aa..03d75e9c3 100644
+--- a/drivers/usb/dwc2/hcd.c
++++ b/drivers/usb/dwc2/hcd.c
+@@ -54,7 +54,14 @@ static void dwc2_enable_common_interrupts(struct dwc2_hsotg *hsotg)
+ 
+ 	if (!hsotg->params.host_dma)
+ 		intmsk |= GINTSTS_RXFLVL;
+-	if (!hsotg->params.external_id_pin_ctl)
++	/*
++	 * With dr_mode = "host" the mode is forced and the ID pin means nothing.
++	 * On RK3066 the core soft reset itself raises ConIDStsChng: the handler
++	 * reinitialises the core (another soft reset) and cycles port power, so
++	 * the port never stays up long enough to enumerate the device behind it.
++	 */
++	if (!hsotg->params.external_id_pin_ctl &&
++	    hsotg->dr_mode != USB_DR_MODE_HOST)
+ 		intmsk |= GINTSTS_CONIDSTSCHNG;
+ 
+ 	intmsk |= GINTSTS_WKUPINT | GINTSTS_USBSUSP |
