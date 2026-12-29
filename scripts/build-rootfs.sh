@@ -21,7 +21,7 @@ umask 022; mkdir -p "$OUT"; R=$WORK/rootfs; rm -rf --one-file-system "$R"
 PKG="alpine-base openrc busybox-openrc busybox-extras eudev udev-init-scripts-openrc kmod dbus iwd iwd-openrc iw
  bluez bluez-openrc bluez-btmgmt openresolv wireless-regdb linux-firmware-rtlwifi linux-firmware-rtl_bt
  openssh-server openssh-server-common-openrc openssh-sftp-server tzdata ca-certificates e2fsprogs e2fsprogs-extra
- zram-init zram-init-openrc i2c-tools evtest alsa-utils"
+ zram-init zram-init-openrc i2c-tools evtest alsa-utils v4l-utils"
 "$APK" --root "$R" --initdb --arch armv7 --keys-dir "$ROOT/keys/alpine" \
 	-X "$ALPINE_MIRROR/$ALPINE/main" -X "$ALPINE_MIRROR/$ALPINE/community" --update-cache add $PKG ${EXTRA_PACKAGES:-}
 printf '%s\n' "https://dl-cdn.alpinelinux.org/alpine/$ALPINE/main" "https://dl-cdn.alpinelinux.org/alpine/$ALPINE/community" > "$R/etc/apk/repositories"
@@ -34,7 +34,7 @@ grep -qx "Name = $H" "$R/etc/bluetooth/main.conf" || die "cannot set the Bluetoo
 [ -e "$R/usr/share/zoneinfo/$TIMEZONE" ] || die "unknown time zone: $TIMEZONE"
 ln -sf "/usr/share/zoneinfo/$TIMEZONE" "$R/etc/localtime"; echo "$TIMEZONE" > "$R/etc/timezone"
 cp -r "$ROOT"/rootfs/. "$R/"
-chmod 755 "$R"/etc/init.d/{audio-levels,battery-level,link-watch,usb-dhcp} "$R"/usr/local/sbin/*
+chmod 755 "$R"/etc/init.d/{audio-levels,battery-level,link-watch,usb-dhcp} "$R"/usr/local/sbin/* "$R"/usr/local/bin/*
 printf 'uhid\n' >> "$R/etc/modules"     # Bluetooth LE keyboards and remotes
 # restart with a reason (loader, recovery): plain "reboot" does not pass it to the kernel
 "$CLANG" --target=armv7a-linux-gnueabihf -marm -Os -ffreestanding -fno-stack-protector -fno-builtin \

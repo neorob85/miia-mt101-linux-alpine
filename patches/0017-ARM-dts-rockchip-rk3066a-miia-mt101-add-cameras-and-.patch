@@ -1,0 +1,180 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: neorob85 <15906470+neorob85@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 21:02:02 +0100
+Subject: [PATCH] ARM: dts: rockchip: rk3066a-miia-mt101: add cameras and
+ microphone
+
+GC2035 (rear) and GC0308 (front) on I2C3 and CIF0. The microphone is between
+LINPUT1 and LINPUT2 of the WM8960, powered by MICBIAS.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../boot/dts/rockchip/rk3066a-miia-mt101.dts  | 123 +++++++++++++++++-
+ 1 file changed, 121 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm/boot/dts/rockchip/rk3066a-miia-mt101.dts b/arch/arm/boot/dts/rockchip/rk3066a-miia-mt101.dts
+index 7041bf4c6..a3bb87e82 100644
+--- a/arch/arm/boot/dts/rockchip/rk3066a-miia-mt101.dts
++++ b/arch/arm/boot/dts/rockchip/rk3066a-miia-mt101.dts
+@@ -11,6 +11,7 @@
+ 
+ /dts-v1/;
+ #include <dt-bindings/input/input.h>
++#include <dt-bindings/media/video-interfaces.h>
+ #include <dt-bindings/pwm/pwm.h>
+ #include <dt-bindings/thermal/thermal.h>
+ #include "rk3066a.dtsi"
+@@ -407,6 +408,14 @@
+ 		};
+ 	};
+ 
++	/* pixel clock of the camera that is on: input of the clock controller (ext_cif0) */
++	ext_cif0: clock-ext-cif0 {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <48000000>;
++		clock-output-names = "ext_cif0";
++	};
++
+ 	/*
+ 	 * ---- audio ----
+ 	 * WM8960 on I2C0 0x1a, I2S0 of the RK3066 is the master (rk29_hw_params of the original
+@@ -422,9 +431,17 @@
+ 		simple-audio-card,format = "i2s";
+ 		simple-audio-card,bitclock-master = <&cpu_dai>;
+ 		simple-audio-card,frame-master = <&cpu_dai>;
+-		simple-audio-card,widgets = "Speaker", "Ext Spk",
++		/*
++		 * One microphone, between LINPUT1 and LINPUT2 (as in wm8960_probe of the original kernel),
++		 * powered by MICBIAS: without the route to MICB it records only silence.
++		 */
++		simple-audio-card,widgets = "Microphone", "Int Mic",
++					    "Speaker", "Ext Spk",
+ 					    "Headphone", "Headphone Jack";
+-		simple-audio-card,routing = "Ext Spk", "SPK_LP",
++		simple-audio-card,routing = "Int Mic", "MICB",
++					    "LINPUT1", "Int Mic",
++					    "LINPUT2", "Int Mic",
++					    "Ext Spk", "SPK_LP",
+ 					    "Ext Spk", "SPK_LN",
+ 					    "Ext Spk", "SPK_RP",
+ 					    "Ext Spk", "SPK_RN",
+@@ -634,6 +651,102 @@
+ 	status = "okay";
+ };
+ 
++/*
++ * ---- cameras ----
++ * Two sensors on I2C3 that share the 8-bit bus of CIF0 and the 24 MHz clock on GPIO1_B3. Each one has
++ * a power-down pin, active high (rk_camera_platform_data of the original kernel); in power-down
++ * the outputs are high impedance. No reset pins. The IDs were read on the tablet.
++ * VDIG1 1.8 V and VMMC 2.8 V are "vcc18_cif" and "vcc28_cif" in the original kernel.
++ */
++&i2c3 {
++	status = "okay";
++	resets = <&cru SRST_I2C3>;	/* the controller stalls at times: see i2c-rk3x.c */
++	clock-frequency = <100000>;
++	/* the sensors answer only with the clock: its pin must be ready before they are probed */
++	pinctrl-0 = <&i2c3_xfer &cif0_clkout>;
++
++	gc2035: camera@3c {			/* rear, 2 MP */
++		compatible = "galaxycore,gc2035";
++		reg = <0x3c>;
++		clocks = <&cru SCLK_CIF0>;
++		assigned-clocks = <&cru SCLK_CIF0>;
++		assigned-clock-rates = <24000000>;
++		powerdown-gpios = <&gpio1 RK_PD6 GPIO_ACTIVE_HIGH>;
++		avdd-supply = <&vcc28_mmc>;
++		iovdd-supply = <&vcc28_mmc>;
++		dvdd-supply = <&vcc18>;
++		orientation = <1>;
++		rotation = <90>;
++
++		port {
++			gc2035_out: endpoint {
++				remote-endpoint = <&cif0_in_gc2035>;
++				bus-width = <8>;
++				hsync-active = <1>;
++				vsync-active = <1>;
++				pclk-sample = <1>;
++			};
++		};
++	};
++
++	gc0308: camera@21 {			/* front, VGA */
++		compatible = "galaxycore,gc0308";
++		reg = <0x21>;
++		clocks = <&cru SCLK_CIF0>;
++		assigned-clocks = <&cru SCLK_CIF0>;
++		assigned-clock-rates = <24000000>;
++		powerdown-gpios = <&gpio1 RK_PB7 GPIO_ACTIVE_HIGH>;
++		vdd28-supply = <&vcc28_mmc>;
++		orientation = <0>;
++		rotation = <270>;
++
++		port {
++			gc0308_out: endpoint {
++				remote-endpoint = <&cif0_in_gc0308>;
++				bus-width = <8>;
++				hsync-active = <1>;
++				vsync-active = <1>;
++				pclk-sample = <1>;
++			};
++		};
++	};
++};
++
++&cif0 {
++	status = "okay";
++
++	ports {
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		port@0 {
++			reg = <0>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			cif0_in_gc2035: endpoint@0 {
++				reg = <0>;
++				remote-endpoint = <&gc2035_out>;
++				bus-type = <MEDIA_BUS_TYPE_PARALLEL>;
++				bus-width = <8>;
++				hsync-active = <1>;
++				vsync-active = <1>;
++				pclk-sample = <1>;
++			};
++
++			cif0_in_gc0308: endpoint@1 {
++				reg = <1>;
++				remote-endpoint = <&gc0308_out>;
++				bus-type = <MEDIA_BUS_TYPE_PARALLEL>;
++				bus-width = <8>;
++				hsync-active = <1>;
++				vsync-active = <1>;
++				pclk-sample = <1>;
++			};
++		};
++	};
++};
++
+ &saradc {
+ 	vref-supply = <&vref_saradc>;
+ 	status = "okay";
+@@ -723,6 +836,12 @@
+ /* ---- pins: pulls enabled as in the original kernel (gpio_pull_updown PullEnable) ---- */
+ 
+ &pinctrl {
++	cif0 {
++		cif0_clkout: cif0-clkout {
++			rockchip,pins = <1 RK_PB3 1 &pcfg_pull_none>;
++		};
++	};
++
+ 	usb-host {
+ 		host_drv_a5: host-drv-a5 {
+ 			rockchip,pins = <0 RK_PA5 RK_FUNC_GPIO &pcfg_pull_none>;
+-- 
+2.47.3
+

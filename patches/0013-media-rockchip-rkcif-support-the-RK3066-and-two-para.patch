@@ -1,0 +1,554 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: neorob85 <15906470+neorob85@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 21:02:02 +0100
+Subject: [PATCH] media: rockchip: rkcif: support the RK3066 and two parallel
+ sensors
+
+The CIF of the RK3066 has the registers of the PX30, plus the crop at 0x44.
+Differences found on the Miia MT-101:
+
+- it writes every line that arrives until the next VSYNC, even past the
+  configured size. With the ping-pong sequence it ran megabytes past the
+  end of the buffers. Use the one-frame mode of the vendor driver (stop,
+  write the address, arm), start after the sensor and stop before it, and
+  keep room for one more frame after every buffer;
+- the sync polarity comes from the endpoint of the device tree.
+
+Two sensors can share the bus: one link is enabled at a time.
+
+All the interrupt flags are now acknowledged: PST_INF_FRAME_END was enabled
+but never cleared, and the kernel ended up disabling the interrupt.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../rockchip/rkcif/rkcif-capture-dvp.c        | 120 +++++++++++++++++-
+ .../rockchip/rkcif/rkcif-capture-dvp.h        |   1 +
+ .../platform/rockchip/rkcif/rkcif-common.h    |  10 +-
+ .../media/platform/rockchip/rkcif/rkcif-dev.c |  14 +-
+ .../platform/rockchip/rkcif/rkcif-interface.c |  45 +++++--
+ .../platform/rockchip/rkcif/rkcif-stream.c    |  67 ++++++++--
+ 6 files changed, 227 insertions(+), 30 deletions(-)
+
+diff --git a/drivers/media/platform/rockchip/rkcif/rkcif-capture-dvp.c b/drivers/media/platform/rockchip/rkcif/rkcif-capture-dvp.c
+index dbaf7636a..73c5b161a 100644
+--- a/drivers/media/platform/rockchip/rkcif/rkcif-capture-dvp.c
++++ b/drivers/media/platform/rockchip/rkcif/rkcif-capture-dvp.c
+@@ -9,6 +9,7 @@
+  * Copyright (C) 2025 Collabora, Ltd.
+  */
+ 
++#include <linux/iopoll.h>
+ #include <media/v4l2-common.h>
+ #include <media/v4l2-fwnode.h>
+ #include <media/v4l2-mc.h>
+@@ -332,6 +333,35 @@ const struct rkcif_dvp_match_data rkcif_px30_vip_dvp_match_data = {
+ 	},
+ };
+ 
++/* same block as the PX30: registers checked with the vendor kernel of the RK3066 */
++const struct rkcif_dvp_match_data rkcif_rk3066_cif_dvp_match_data = {
++	.in_fmts = px30_dvp_in_fmts,
++	.in_fmts_num = ARRAY_SIZE(px30_dvp_in_fmts),
++	.out_fmts = dvp_out_fmts,
++	.out_fmts_num = ARRAY_SIZE(dvp_out_fmts),
++	.has_scaler = true,
++	.has_polarity = true,
++	.oneframe = true,
++	.regs = {
++		[RKCIF_DVP_CTRL] = 0x00,
++		[RKCIF_DVP_INTEN] = 0x04,
++		[RKCIF_DVP_INTSTAT] = 0x08,
++		[RKCIF_DVP_FOR] = 0x0c,
++		[RKCIF_DVP_LINE_NUM_ADDR] = 0x10,
++		[RKCIF_DVP_FRM0_ADDR_Y] = 0x14,
++		[RKCIF_DVP_FRM0_ADDR_UV] = 0x18,
++		[RKCIF_DVP_FRM1_ADDR_Y] = 0x1c,
++		[RKCIF_DVP_FRM1_ADDR_UV] = 0x20,
++		[RKCIF_DVP_VIR_LINE_WIDTH] = 0x24,
++		[RKCIF_DVP_SET_SIZE] = 0x28,
++		[RKCIF_DVP_CROP] = 0x44,
++		[RKCIF_DVP_SCL_CTRL] = 0x48,
++		[RKCIF_DVP_FRAME_STATUS] = 0x60,
++		[RKCIF_DVP_LAST_LINE] = 0x68,
++		[RKCIF_DVP_LAST_PIX] = 0x6c,
++	},
++};
++
+ static const struct rkcif_input_fmt rk3568_dvp_in_fmts[] = {
+ 	{
+ 		.mbus_code = MEDIA_BUS_FMT_YUYV8_2X8,
+@@ -646,6 +676,14 @@ static void rkcif_dvp_queue_buffer(struct rkcif_stream *stream,
+ 	struct rkcif_buffer *buffer = stream->buffers[index];
+ 	u32 frm_addr_y, frm_addr_uv;
+ 
++	/* the address of the only buffer goes in both places, as in the vendor driver */
++	if (stream->oneframe) {
++		if (index)
++			return;
++		rkcif_dvp_write(rkcif, RKCIF_DVP_FRM1_ADDR_Y, buffer->buff_addr[RKCIF_PLANE_Y]);
++		rkcif_dvp_write(rkcif, RKCIF_DVP_FRM1_ADDR_UV, buffer->buff_addr[RKCIF_PLANE_UV]);
++	}
++
+ 	frm_addr_y = index ? RKCIF_DVP_FRM1_ADDR_Y : RKCIF_DVP_FRM0_ADDR_Y;
+ 	frm_addr_uv = index ? RKCIF_DVP_FRM1_ADDR_UV : RKCIF_DVP_FRM0_ADDR_UV;
+ 
+@@ -653,6 +691,29 @@ static void rkcif_dvp_queue_buffer(struct rkcif_stream *stream,
+ 	rkcif_dvp_write(rkcif, frm_addr_uv, buffer->buff_addr[RKCIF_PLANE_UV]);
+ }
+ 
++/* sync polarity of the sensor that is linked now */
++static u32 rkcif_dvp_polarity(struct rkcif_interface *interface)
++{
++	struct media_pad *pad =
++		media_pad_remote_pad_first(&interface->pads[RKCIF_IF_PAD_SINK]);
++	unsigned int flags = 0;
++	u32 val = 0;
++
++	for (unsigned int i = 0; pad && i < RKCIF_REMOTE_MAX; i++) {
++		struct rkcif_remote *remote = interface->remotes[i];
++
++		if (remote && remote->sd && &remote->sd->entity == pad->entity)
++			flags = remote->parallel_flags;
++	}
++
++	if (flags & V4L2_MBUS_VSYNC_ACTIVE_HIGH)
++		val |= RKCIF_FORMAT_VSY_HIGH_ACTIVE;
++	if (flags & V4L2_MBUS_HSYNC_ACTIVE_LOW)
++		val |= RKCIF_FORMAT_HSY_LOW_ACTIVE;
++
++	return val;
++}
++
+ static int rkcif_dvp_start_streaming(struct rkcif_stream *stream)
+ {
+ 	struct rkcif_device *rkcif = stream->rkcif;
+@@ -684,6 +745,8 @@ static int rkcif_dvp_start_streaming(struct rkcif_stream *stream)
+ 		val |= RKCIF_FORMAT_BT1120_CLOCK_DOUBLE_EDGES;
+ 	val |= active_in_fmt->dvp_fmt_val;
+ 	val |= active_out_fmt->dvp_fmt_val;
++	if (rkcif->match_data->dvp->has_polarity)
++		val |= rkcif_dvp_polarity(interface);
+ 	rkcif_dvp_write(rkcif, RKCIF_DVP_FOR, val);
+ 
+ 	val = stream->pix.width;
+@@ -708,7 +771,8 @@ static int rkcif_dvp_start_streaming(struct rkcif_stream *stream)
+ 			RKCIF_INTEN_PST_INF_FRAME_END_EN);
+ 
+ 	rkcif_dvp_write(rkcif, RKCIF_DVP_CTRL,
+-			RKCIF_CTRL_AXI_BURST_16 | RKCIF_CTRL_MODE_PINGPONG |
++			RKCIF_CTRL_AXI_BURST_16 |
++			(stream->oneframe ? 0 : RKCIF_CTRL_MODE_PINGPONG) |
+ 			RKCIF_CTRL_ENABLE_CAPTURE);
+ 
+ 	ret = 0;
+@@ -751,6 +815,43 @@ static void rkcif_dvp_set_crop(struct rkcif_stream *stream, u16 left, u16 top)
+ 	rkcif_dvp_write(rkcif, RKCIF_DVP_CROP, val);
+ }
+ 
++/*
++ * One-frame mode (RK3066), with the sequence of the vendor driver: at the end of a frame the capture
++ * stops, and it is armed again after the address of the next buffer. The addresses must not change
++ * while the capture is enabled: the DMA would go on writing past the end of the old buffer.
++ */
++static void rkcif_dvp_oneframe_isr(struct rkcif_stream *stream, u32 intstat)
++{
++	struct rkcif_device *rkcif = stream->rkcif;
++	u32 ctrl = rkcif_dvp_read(rkcif, RKCIF_DVP_CTRL);
++	u32 lines, stat;
++
++	if (!(intstat & (RKCIF_INTSTAT_PST_INF_FRAME_END | RKCIF_INTSTAT_FRAME_END)))
++		return;
++
++	rkcif_dvp_write(rkcif, RKCIF_DVP_CTRL, ctrl & ~RKCIF_CTRL_ENABLE_CAPTURE);
++
++	/* the last data is still on its way to the memory; it never arrives if the frame is partial */
++	readl_poll_timeout_atomic(rkcif->base_addr + rkcif->match_data->dvp->regs[RKCIF_DVP_FRAME_STATUS],
++				  stat, stat & RKCIF_INTSTAT_F0_READY, 1, 1000);
++	lines = RKCIF_FETCH_Y(rkcif_dvp_read(rkcif, RKCIF_DVP_LAST_LINE));
++	rkcif_dvp_write(rkcif, RKCIF_DVP_INTSTAT, RKCIF_INTSTAT_CLS);
++
++	if (stream->stopping) {
++		rkcif_dvp_stop_streaming(stream);
++		wake_up(&stream->wq_stopped);
++		return;
++	}
++
++	if ((stat & RKCIF_INTSTAT_F0_READY) && lines == stream->pix.height)
++		rkcif_stream_pingpong(stream);
++	else	/* partial frame: same buffer again */
++		rkcif_dvp_queue_buffer(stream, 0);
++
++	rkcif_dvp_write(rkcif, RKCIF_DVP_FRAME_STATUS, RKCIF_INTSTAT_F1_READY);
++	rkcif_dvp_write(rkcif, RKCIF_DVP_CTRL, ctrl | RKCIF_CTRL_ENABLE_CAPTURE);
++}
++
+ irqreturn_t rkcif_dvp_isr(int irq, void *ctx)
+ {
+ 	struct device *dev = ctx;
+@@ -767,11 +868,19 @@ irqreturn_t rkcif_dvp_isr(int irq, void *ctx)
+ 	lastline = RKCIF_FETCH_Y(rkcif_dvp_read(rkcif, RKCIF_DVP_LAST_LINE));
+ 	lastpix = RKCIF_FETCH_Y(rkcif_dvp_read(rkcif, RKCIF_DVP_LAST_PIX));
+ 
+-	if (intstat & RKCIF_INTSTAT_FRAME_END) {
+-		rkcif_dvp_write(rkcif, RKCIF_DVP_INTSTAT,
+-				RKCIF_INTSTAT_FRAME_END_CLR |
+-				RKCIF_INTSTAT_LINE_END_CLR);
++	/* acknowledge everything: PST_INF_FRAME_END is enabled too and would fire forever */
++	if (intstat) {
++		rkcif_dvp_write(rkcif, RKCIF_DVP_INTSTAT, intstat);
++		ret = IRQ_HANDLED;
++	}
+ 
++	if (rkcif->match_data->dvp->oneframe) {
++		rkcif_dvp_oneframe_isr(&rkcif->interfaces[RKCIF_DVP].streams[RKCIF_ID0],
++				       intstat);
++		return ret;
++	}
++
++	if (intstat & RKCIF_INTSTAT_FRAME_END) {
+ 		stream = &rkcif->interfaces[RKCIF_DVP].streams[RKCIF_ID0];
+ 
+ 		if (stream->stopping) {
+@@ -827,6 +936,7 @@ int rkcif_dvp_register(struct rkcif_device *rkcif)
+ 		stream->interface = interface;
+ 		stream->out_fmts = rkcif->match_data->dvp->out_fmts;
+ 		stream->out_fmts_num = rkcif->match_data->dvp->out_fmts_num;
++		stream->oneframe = rkcif->match_data->dvp->oneframe;
+ 		stream->queue_buffer = rkcif_dvp_queue_buffer;
+ 		stream->start_streaming = rkcif_dvp_start_streaming;
+ 		stream->stop_streaming = rkcif_dvp_stop_streaming;
+diff --git a/drivers/media/platform/rockchip/rkcif/rkcif-capture-dvp.h b/drivers/media/platform/rockchip/rkcif/rkcif-capture-dvp.h
+index a4ed37833..947f77c7b 100644
+--- a/drivers/media/platform/rockchip/rkcif/rkcif-capture-dvp.h
++++ b/drivers/media/platform/rockchip/rkcif/rkcif-capture-dvp.h
+@@ -14,6 +14,7 @@
+ #include "rkcif-common.h"
+ 
+ extern const struct rkcif_dvp_match_data rkcif_px30_vip_dvp_match_data;
++extern const struct rkcif_dvp_match_data rkcif_rk3066_cif_dvp_match_data;
+ extern const struct rkcif_dvp_match_data rkcif_rk3568_vicap_dvp_match_data;
+ 
+ int rkcif_dvp_register(struct rkcif_device *rkcif);
+diff --git a/drivers/media/platform/rockchip/rkcif/rkcif-common.h b/drivers/media/platform/rockchip/rkcif/rkcif-common.h
+index 4d9211ba9..670941bb3 100644
+--- a/drivers/media/platform/rockchip/rkcif/rkcif-common.h
++++ b/drivers/media/platform/rockchip/rkcif/rkcif-common.h
+@@ -28,6 +28,8 @@
+ 
+ #define RKCIF_DRIVER_NAME "rockchip-cif"
+ #define RKCIF_CLK_MAX	  5
++/* sensors that share the pins of the DVP: only one can be powered at a time */
++#define RKCIF_REMOTE_MAX  2
+ 
+ enum rkcif_format_type {
+ 	RKCIF_FMT_TYPE_INVALID,
+@@ -137,6 +139,7 @@ struct rkcif_remote {
+ 	struct v4l2_subdev *sd;
+ 
+ 	struct rkcif_interface *interface;
++	unsigned int parallel_flags;
+ };
+ 
+ struct rkcif_stream {
+@@ -151,6 +154,9 @@ struct rkcif_stream {
+ 	int frame_idx;
+ 	int frame_phase;
+ 
++	/* one buffer at a time, instead of the ping-pong mode */
++	bool oneframe;
++
+ 	/* in case of no available buffer, HW can write to the dummy buffer */
+ 	struct rkcif_dummy_buffer dummy;
+ 
+@@ -184,7 +190,7 @@ struct rkcif_interface {
+ 	enum rkcif_interface_status status;
+ 	enum rkcif_interface_index index;
+ 	struct rkcif_device *rkcif;
+-	struct rkcif_remote *remote;
++	struct rkcif_remote *remotes[RKCIF_REMOTE_MAX];
+ 	struct rkcif_stream streams[RKCIF_ID_MAX];
+ 	unsigned int streams_num;
+ 	const struct rkcif_input_fmt *in_fmts;
+@@ -219,6 +225,8 @@ struct rkcif_dvp_match_data {
+ 	unsigned int out_fmts_num;
+ 	void (*setup)(struct rkcif_device *rkcif);
+ 	bool has_scaler;
++	bool has_polarity;
++	bool oneframe;
+ 	bool has_ids;
+ 	unsigned int regs[RKCIF_DVP_REGISTER_MAX];
+ };
+diff --git a/drivers/media/platform/rockchip/rkcif/rkcif-dev.c b/drivers/media/platform/rockchip/rkcif/rkcif-dev.c
+index be3a174b9..552568957 100644
+--- a/drivers/media/platform/rockchip/rkcif/rkcif-dev.c
++++ b/drivers/media/platform/rockchip/rkcif/rkcif-dev.c
+@@ -39,6 +39,12 @@ static const struct rkcif_match_data px30_vip_match_data = {
+ 	.dvp = &rkcif_px30_vip_dvp_match_data,
+ };
+ 
++static const struct rkcif_match_data rk3066_cif_match_data = {
++	.clks = px30_vip_clks,
++	.clks_num = ARRAY_SIZE(px30_vip_clks),
++	.dvp = &rkcif_rk3066_cif_dvp_match_data,
++};
++
+ static const char *const rk3568_vicap_clks[] = {
+ 	"aclk",
+ 	"hclk",
+@@ -72,6 +78,10 @@ static const struct of_device_id rkcif_plat_of_match[] = {
+ 		.compatible = "rockchip,px30-vip",
+ 		.data = &px30_vip_match_data,
+ 	},
++	{
++		.compatible = "rockchip,rk3066-cif",
++		.data = &rk3066_cif_match_data,
++	},
+ 	{
+ 		.compatible = "rockchip,rk3568-vicap",
+ 		.data = &rk3568_vicap_match_data,
+@@ -122,8 +132,10 @@ static int rkcif_notifier_bound(struct v4l2_async_notifier *notifier,
+ 		&remote->interface->pads[RKCIF_IF_PAD_SINK];
+ 	int ret;
+ 
++	/* only one sensor can be linked: the first one, until user space changes it */
+ 	ret = v4l2_create_fwnode_links_to_pad(sd, sink_pad,
+-					      MEDIA_LNK_FL_ENABLED);
++					      remote == remote->interface->remotes[0] ?
++					      MEDIA_LNK_FL_ENABLED : 0);
+ 	if (ret) {
+ 		dev_err(rkcif->dev, "failed to link source pad of %s\n",
+ 			sd->name);
+diff --git a/drivers/media/platform/rockchip/rkcif/rkcif-interface.c b/drivers/media/platform/rockchip/rkcif/rkcif-interface.c
+index 414a9980c..ac05e47e6 100644
+--- a/drivers/media/platform/rockchip/rkcif/rkcif-interface.c
++++ b/drivers/media/platform/rockchip/rkcif/rkcif-interface.c
+@@ -19,11 +19,6 @@ static inline struct rkcif_interface *to_rkcif_interface(struct v4l2_subdev *sd)
+ 	return container_of(sd, struct rkcif_interface, sd);
+ }
+ 
+-static const struct media_entity_operations rkcif_interface_media_ops = {
+-	.link_validate = v4l2_subdev_link_validate,
+-	.has_pad_interdep = v4l2_subdev_has_pad_interdep,
+-};
+-
+ static int rkcif_interface_set_fmt(struct v4l2_subdev *sd,
+ 				   struct v4l2_subdev_state *state,
+ 				   struct v4l2_subdev_format *format)
+@@ -304,7 +299,28 @@ static const struct v4l2_subdev_internal_ops rkcif_interface_internal_ops = {
+ 	.init_state = rkcif_interface_init_state,
+ };
+ 
+-static int rkcif_interface_add(struct rkcif_interface *interface)
++static int rkcif_interface_link_setup(struct media_entity *entity,
++				      const struct media_pad *local,
++				      const struct media_pad *remote, u32 flags)
++{
++	/* the sensors share the pins: a new one only after the other is unlinked */
++	if (local->index == RKCIF_IF_PAD_SINK && (flags & MEDIA_LNK_FL_ENABLED)) {
++		struct media_pad *linked = media_pad_remote_pad_first(local);
++
++		if (linked && linked != remote)
++			return -EBUSY;
++	}
++
++	return 0;
++}
++
++static const struct media_entity_operations rkcif_interface_media_ops = {
++	.link_setup = rkcif_interface_link_setup,
++	.link_validate = v4l2_subdev_link_validate,
++	.has_pad_interdep = v4l2_subdev_has_pad_interdep,
++};
++
++static int rkcif_interface_add(struct rkcif_interface *interface, unsigned int id)
+ {
+ 	struct rkcif_device *rkcif = interface->rkcif;
+ 	struct rkcif_remote *remote;
+@@ -316,10 +332,11 @@ static int rkcif_interface_add(struct rkcif_interface *interface)
+ 	int ret;
+ 
+ 	ep = fwnode_graph_get_endpoint_by_id(dev_fwnode(dev), interface->index,
+-					     0, 0);
++					     id, 0);
+ 	if (!ep)
+ 		return -ENODEV;
+ 
++	memset(vep, 0, sizeof(*vep));
+ 	vep->bus_type = V4L2_MBUS_UNKNOWN;
+ 	ret = v4l2_fwnode_endpoint_parse(ep, vep);
+ 	if (ret)
+@@ -345,7 +362,9 @@ static int rkcif_interface_add(struct rkcif_interface *interface)
+ 	}
+ 
+ 	remote->interface = interface;
+-	interface->remote = remote;
++	if (vep->bus_type == V4L2_MBUS_PARALLEL)
++		remote->parallel_flags = vep->bus.parallel.flags;
++	interface->remotes[id] = remote;
+ 	interface->status = RKCIF_IF_ACTIVE;
+ 	ret = 0;
+ 
+@@ -395,10 +414,18 @@ int rkcif_interface_register(struct rkcif_device *rkcif,
+ 		goto err_subdev_cleanup;
+ 	}
+ 
+-	ret = rkcif_interface_add(interface);
++	ret = rkcif_interface_add(interface, 0);
+ 	if (ret)
+ 		goto err_subdev_unregister;
+ 
++	if (interface->type == RKCIF_IF_DVP) {
++		for (unsigned int i = 1; i < RKCIF_REMOTE_MAX; i++) {
++			ret = rkcif_interface_add(interface, i);
++			if (ret && ret != -ENODEV)
++				goto err_subdev_unregister;
++		}
++	}
++
+ 	return 0;
+ 
+ err_subdev_unregister:
+diff --git a/drivers/media/platform/rockchip/rkcif/rkcif-stream.c b/drivers/media/platform/rockchip/rkcif/rkcif-stream.c
+index 3130d420a..6f0028130 100644
+--- a/drivers/media/platform/rockchip/rkcif/rkcif-stream.c
++++ b/drivers/media/platform/rockchip/rkcif/rkcif-stream.c
+@@ -99,14 +99,28 @@ void rkcif_stream_pingpong(struct rkcif_stream *stream)
+ 	if (stream->queue_buffer)
+ 		stream->queue_buffer(stream, stream->frame_phase);
+ 
+-	stream->frame_phase = 1 - stream->frame_phase;
++	if (!stream->oneframe)
++		stream->frame_phase = 1 - stream->frame_phase;
++}
++
++/*
++ * The CIF of the RK3066 writes all the lines that arrive until the next VSYNC, even past the size
++ * set in the registers, and there is no IOMMU to stop it. If the sync is lost (loose cable,
++ * interference) the lines in excess must not end up in the memory of others: leave room for one
++ * more frame.
++ */
++static u32 rkcif_stream_buffer_size(struct rkcif_stream *stream, unsigned int plane)
++{
++	u32 size = stream->pix.plane_fmt[plane].sizeimage;
++
++	return stream->oneframe ? 2 * size : size;
+ }
+ 
+ static int rkcif_stream_init_buffers(struct rkcif_stream *stream)
+ {
+ 	struct v4l2_pix_format_mplane *pix = &stream->pix;
+ 
+-	stream->dummy.size = pix->num_planes * pix->plane_fmt[0].sizeimage;
++	stream->dummy.size = pix->num_planes * rkcif_stream_buffer_size(stream, 0);
+ 	stream->dummy.vaddr =
+ 		dma_alloc_attrs(stream->rkcif->dev, stream->dummy.size,
+ 				&stream->dummy.buffer.buff_addr[0], GFP_KERNEL,
+@@ -123,7 +137,7 @@ static int rkcif_stream_init_buffers(struct rkcif_stream *stream)
+ 	if (!stream->buffers[0])
+ 		goto err_dummy_free;
+ 
+-	stream->buffers[1] = rkcif_stream_pop_buffer(stream);
++	stream->buffers[1] = stream->oneframe ? NULL : rkcif_stream_pop_buffer(stream);
+ 	if (!stream->buffers[1]) {
+ 		stream->buffers[1] = &stream->dummy.buffer;
+ 		stream->buffers[1]->is_dummy = true;
+@@ -186,12 +200,12 @@ static int rkcif_stream_setup_queue(struct vb2_queue *queue,
+ 			return -EINVAL;
+ 
+ 		for (unsigned int i = 0; i < pix->num_planes; i++)
+-			if (sizes[i] < pix->plane_fmt[i].sizeimage)
++			if (sizes[i] < rkcif_stream_buffer_size(stream, i))
+ 				return -EINVAL;
+ 	} else {
+ 		*num_planes = pix->num_planes;
+ 		for (unsigned int i = 0; i < pix->num_planes; i++)
+-			sizes[i] = pix->plane_fmt[i].sizeimage;
++			sizes[i] = rkcif_stream_buffer_size(stream, i);
+ 	}
+ 
+ 	return 0;
+@@ -275,23 +289,37 @@ static int rkcif_stream_start_streaming(struct vb2_queue *queue,
+ 	if (ret)
+ 		goto err_runtime_put;
+ 
++	/* without ping-pong the sensor starts first: see rkcif_stream_stop_streaming() */
++	mask = BIT_ULL(stream->id);
++	if (stream->oneframe) {
++		ret = v4l2_subdev_enable_streams(&stream->interface->sd,
++						 RKCIF_IF_PAD_SRC, mask);
++		if (ret < 0)
++			goto err_runtime_put;
++	}
++
+ 	if (stream->start_streaming) {
+ 		ret = stream->start_streaming(stream);
+ 		if (ret < 0)
+-			goto err_runtime_put;
++			goto err_disable_streams;
+ 	}
+ 
+-	mask = BIT_ULL(stream->id);
+-	ret = v4l2_subdev_enable_streams(&stream->interface->sd,
+-					 RKCIF_IF_PAD_SRC, mask);
+-	if (ret < 0)
+-		goto err_stop_stream;
++	if (!stream->oneframe) {
++		ret = v4l2_subdev_enable_streams(&stream->interface->sd,
++						 RKCIF_IF_PAD_SRC, mask);
++		if (ret < 0)
++			goto err_stop_stream;
++	}
+ 
+ 	return 0;
+ 
+ err_stop_stream:
+ 	if (stream->stop_streaming)
+ 		stream->stop_streaming(stream);
++err_disable_streams:
++	if (stream->oneframe)
++		v4l2_subdev_disable_streams(&stream->interface->sd,
++					    RKCIF_IF_PAD_SRC, mask);
+ err_runtime_put:
+ 	pm_runtime_put(rkcif->dev);
+ err_pipeline_stop:
+@@ -309,8 +337,13 @@ static void rkcif_stream_stop_streaming(struct vb2_queue *queue)
+ 	int ret;
+ 
+ 	mask = BIT_ULL(stream->id);
+-	v4l2_subdev_disable_streams(&stream->interface->sd, RKCIF_IF_PAD_SRC,
+-				    mask);
++	/*
++	 * Without ping-pong the receiver stops first, at the end of a frame: it does not limit the
++	 * lines that it writes, and a sensor that is turned off sends spurious ones.
++	 */
++	if (!stream->oneframe)
++		v4l2_subdev_disable_streams(&stream->interface->sd,
++					    RKCIF_IF_PAD_SRC, mask);
+ 
+ 	stream->stopping = true;
+ 	ret = wait_event_timeout(stream->wq_stopped, !stream->stopping,
+@@ -319,6 +352,10 @@ static void rkcif_stream_stop_streaming(struct vb2_queue *queue)
+ 	if (!ret && stream->stop_streaming)
+ 		stream->stop_streaming(stream);
+ 
++	if (stream->oneframe)
++		v4l2_subdev_disable_streams(&stream->interface->sd,
++					    RKCIF_IF_PAD_SRC, mask);
++
+ 	pm_runtime_put(rkcif->dev);
+ 
+ 	rkcif_stream_return_all_buffers(stream, VB2_BUF_STATE_ERROR);
+@@ -512,7 +549,9 @@ static int rkcif_stream_init_vb2_queue(struct vb2_queue *q,
+ 				       struct rkcif_stream *stream)
+ {
+ 	q->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+-	q->io_modes = VB2_MMAP | VB2_DMABUF;
++	q->io_modes = VB2_MMAP;
++	if (!stream->oneframe)	/* imported buffers have no extra room */
++		q->io_modes |= VB2_DMABUF;
+ 	q->drv_priv = stream;
+ 	q->ops = &rkcif_stream_vb2_ops;
+ 	q->mem_ops = &vb2_dma_contig_memops;
+-- 
+2.47.3
+

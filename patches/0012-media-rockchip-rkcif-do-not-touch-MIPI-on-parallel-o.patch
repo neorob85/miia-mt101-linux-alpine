@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: neorob85 <15906470+neorob85@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 21:02:02 +0100
+Subject: [PATCH] media: rockchip: rkcif: do not touch MIPI on parallel-only
+ chips
+
+The interrupt handler reads match_data->mipi, which is NULL on the PX30 (and
+on the RK3066, added next): the first frame ends in a kernel panic.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/media/platform/rockchip/rkcif/rkcif-capture-mipi.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/drivers/media/platform/rockchip/rkcif/rkcif-capture-mipi.c b/drivers/media/platform/rockchip/rkcif/rkcif-capture-mipi.c
+index bc9518f8d..2c97e8395 100644
+--- a/drivers/media/platform/rockchip/rkcif/rkcif-capture-mipi.c
++++ b/drivers/media/platform/rockchip/rkcif/rkcif-capture-mipi.c
+@@ -817,6 +817,10 @@ irqreturn_t rkcif_mipi_isr(int irq, void *ctx)
+ 	irqreturn_t ret = IRQ_NONE;
+ 	u32 intstat;
+ 
++	/* the PX30 and the RK3066 have only the parallel port */
++	if (!rkcif->match_data->mipi)
++		return ret;
++
+ 	for (unsigned int i = 0; i < rkcif->match_data->mipi->mipi_num; i++) {
+ 		enum rkcif_interface_index index = RKCIF_MIPI_BASE + i;
+ 		struct rkcif_interface *interface = &rkcif->interfaces[index];
+-- 
+2.47.3
+

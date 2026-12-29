@@ -1,0 +1,27 @@
+#!/bin/sh
+# Take a picture. Usage: take-photo rear|front [file.jpg] [WIDTHxHEIGHT]
+#   rear (GC2035): 1600x1200 or 800x600; front (GC0308): 640x480
+# JPEG with ffmpeg if it is installed (apk add ffmpeg); otherwise the raw NV12 picture is saved.
+rear="gc2035 3-003c"; front="gc0308 3-0021"
+case $1 in
+	rear) on=$rear; off=$front; size=${3:-1600x1200} ;;
+	front) on=$front; off=$rear; size=${3:-640x480} ;;
+	*) sed -n '2,4s/^# //p' "$0"; exit 1 ;;
+esac
+out=${2:-/tmp/$1.jpg}; raw=$(mktemp) || exit 1; trap 'rm -f "$raw"' EXIT
+for m in /dev/media[0-9]*; do media-ctl -d "$m" -p 2>/dev/null | grep -q "^driver.*rockchip-cif" && dev=$m; done
+[ -n "$dev" ] || { echo "cameras not found" >&2; exit 1; }
+# one sensor at a time on the shared bus
+media-ctl -d "$dev" -l "\"$off\":0->\"rkcif-dvp0\":0[0]" && media-ctl -d "$dev" -l "\"$on\":0->\"rkcif-dvp0\":0[1]" &&
+media-ctl -d "$dev" -V "\"$on\":0[fmt:UYVY8_2X8/$size field:none]" &&
+media-ctl -d "$dev" -V "\"rkcif-dvp0\":0[fmt:UYVY8_2X8/$size field:none]" || { echo "cannot set the camera (in use?)" >&2; exit 1; }
+# the first frames are for the automatic exposure and white balance
+timeout 30 v4l2-ctl -d "$(media-ctl -d "$dev" -e rkcif-dvp0-id0)" --stream-mmap=4 --stream-skip=30 --stream-count=1 \
+	--set-fmt-video=width="${size%x*}",height="${size#*x}",pixelformat=NV12 --stream-to="$raw" >/dev/null 2>&1
+[ -s "$raw" ] || { echo "no picture from the camera" >&2; exit 1; }
+if command -v ffmpeg >/dev/null; then
+	ffmpeg -v error -y -f rawvideo -pix_fmt nv12 -s "$size" -i "$raw" -frames:v 1 -q:v 3 "$out" || exit 1
+else
+	out=${out%.jpg}.nv12; cp "$raw" "$out"
+fi
+echo "$out"

@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: neorob85 <15906470+neorob85@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 21:02:02 +0100
+Subject: [PATCH] ARM: dts: rockchip: rk3066a: add CIF0 and fix the pins of
+ I2C3
+
+I2C3 is function 1 of GPIO3_A2 and GPIO3_A3, not 2 (vendor kernel, and the
+bus does not work otherwise).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ arch/arm/boot/dts/rockchip/rk3066a.dtsi | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm/boot/dts/rockchip/rk3066a.dtsi b/arch/arm/boot/dts/rockchip/rk3066a.dtsi
+index 3f6d49459..8a4f5d6fd 100644
+--- a/arch/arm/boot/dts/rockchip/rk3066a.dtsi
++++ b/arch/arm/boot/dts/rockchip/rk3066a.dtsi
+@@ -82,6 +82,17 @@
+ 		};
+ 	};
+ 
++	cif0: video-capture@10108000 {
++		compatible = "rockchip,rk3066-cif";
++		reg = <0x10108000 0x200>;
++		interrupts = <GIC_SPI 11 IRQ_TYPE_LEVEL_HIGH>;
++		clocks = <&cru ACLK_CIF0>, <&cru HCLK_CIF0>, <&cru PCLK_CIF0>;
++		clock-names = "aclk", "hclk", "pclk";
++		power-domains = <&power RK3066_PD_VIO>;
++		resets = <&cru SRST_CIF0>;
++		status = "disabled";
++	};
++
+ 	vop0: vop@1010c000 {
+ 		compatible = "rockchip,rk3066-vop";
+ 		reg = <0x1010c000 0x19c>;
+@@ -454,8 +465,8 @@
+ 
+ 		i2c3 {
+ 			i2c3_xfer: i2c3-xfer {
+-				rockchip,pins = <3 RK_PA2 2 &pcfg_pull_none>,
+-						<3 RK_PA3 2 &pcfg_pull_none>;
++				rockchip,pins = <3 RK_PA2 1 &pcfg_pull_none>,
++						<3 RK_PA3 1 &pcfg_pull_none>;
+ 			};
+ 		};
+ 
+-- 
+2.47.3
+

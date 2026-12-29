@@ -30,11 +30,11 @@ screen. There is no desktop.
 | Video decoder (H.264, MPEG-2, VP8) | ✅ `hantro-vpu`, H.264 used with a camera stream |
 | Charging, battery level | ✅ with its power supply, not from USB. The percentage is an estimate from the voltage |
 | Clock, temperature, CPU frequency | ✅ 312 to 1200 MHz; slows down at 70 °C, turns off at 100 °C |
-| Sound (WM8960) | ✅ built-in speaker; headphones and microphone not tested |
+| Sound (WM8960) | ✅ built-in speaker and microphone (one, the same signal on both channels); headphones not tested |
 | Restart into the loader or the recovery | ✅ `reboot-to` |
 | Accelerometer | detected, values not checked |
 | Power off, suspend, microSD, HDMI | not tested or not described in the device tree |
-| Cameras | ❌ no driver |
+| Cameras | ✅ rear GC2035 (1600x1200 at 6 fps, 800x600 at 12 fps) and front GC0308 (640x480 at 25 fps), one at a time: `take-photo rear`. Fixed focus; colours are warm under artificial light, not tested in daylight |
 
 About 1000 MB of RAM are available.
 

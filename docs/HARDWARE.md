@@ -16,7 +16,7 @@
 | Sound | Wolfson WM8960 | I²C 0 `0x1a` + I²S |
 | Accelerometer | Freescale MMA7660 | I²C 0 `0x4c` |
 | Wi-Fi and Bluetooth | Realtek RTL8723AU | USB `0bda:0724`, behind a GL850G hub |
-| Cameras | GalaxyCore GC0308 and GC2035 (no driver) | I²C 3 |
+| Cameras | GalaxyCore GC2035 (rear, `0x3c`) and GC0308 (front, `0x21`), 8-bit bus on CIF0 | I²C 3 |
 | Battery | voltage only, no fuel gauge | SARADC channel 0 |
 
 Board: `ZM1003-MB V1.6`. Kernel messages also go to the `UART-RX`/`UART-TX` pads next to the SoC (115200 baud,

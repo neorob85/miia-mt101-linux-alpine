@@ -1,5 +1,6 @@
 #!/sbin/openrc-run
-# WM8960 codec: DAC and speaker at 0 dB, class D x1.4 (levels tested on the tablet), headphones -31 dB
+# WM8960 codec: DAC and speaker at 0 dB, class D x1.4 (levels tested on the tablet), headphones -31 dB.
+# Microphone: LINPUT1 and LINPUT2, +20 dB and +12 dB, left channel copied to the right one
 description="Sound: codec levels"
 depend() { after udev udev-trigger modules; }
 start() {
@@ -10,6 +11,11 @@ start() {
 	for c in "Left Output Mixer PCM,on" "Right Output Mixer PCM,on" "Playback,255" \
 		 "Speaker,121" "Speaker AC,2" "Speaker DC,2" "Headphone,90"; do
 		timeout 10 amixer -q -c 0 sset "${c%%,*}" "${c#*,}" || ewarn "not set: $c"
+	done
+	for c in "Left Boost Mixer LINPUT1 Switch,on" "Left Boost Mixer LINPUT2 Switch,on" \
+		 "Left Input Mixer Boost Switch,on" "Left Input Boost Mixer LINPUT1 Volume,2" \
+		 "Capture Volume,39" "Capture Switch,on" "ADC Data Output Select,1"; do
+		timeout 10 amixer -q -c 0 cset "name=${c%%,*}" "${c#*,}" || ewarn "not set: $c"
 	done
 	eend 0
 }
