@@ -14,11 +14,11 @@ S=$(rescue 'cat /sys/class/block/rkftl-user/size'); [ "${S:-0}" -gt 16777216 ] |
 if [ "${YES:-0}" != 1 ]; then read -rp "This ERASES the partition user ($((S / 2097152)) GiB). Type ERASE: " a; [ "$a" = ERASE ] || die "cancelled"; fi
 M=/tmp/newroot
 echo "== ext4 on the partition user"
-T=600 rescue "mkdir -p $M; umount $M 2>/dev/null; mke2fs -q -F -t ext4 -L alpine -m 1 -E nodiscard /dev/rkftl-user && mount -t ext4 -o noatime /dev/rkftl-user $M && echo FORMATTED" | tee /dev/stderr | grep -q FORMATTED || die "mke2fs"
+T=600 rescue "mkdir -p $M; umount $M 2>/dev/null; mke2fs -q -F -t ext4 -L alpine -m 1 -E nodiscard /dev/rkftl-user && mount -t ext4 -o noatime /dev/rkftl-user $M && echo FORMATTED" | tee -a /dev/stderr | grep -q FORMATTED || die "mke2fs"
 echo "== copying the system ($(du -h "$OUT/rootfs.tar.gz" | cut -f1))"
 T=5 rescue "(nc -l -p 5001 | gunzip | tar -x -C $M; echo \$? > /tmp/tar-done) >/tmp/tar.log 2>&1 &" || true
 sleep 1; nc -N "$USB_IP" 5001 < "$OUT/rootfs.tar.gz"
-T=900 rescue "i=0; while [ ! -s /tmp/tar-done ] && [ \$i -lt 800 ]; do sleep 1; i=\$((i+1)); done; cat /tmp/tar-done /tmp/tar.log; rm -f /tmp/tar-done; sync; echo SYNCED" | tee /dev/stderr | grep -q SYNCED || die "copy"
+T=900 rescue "i=0; while [ ! -s /tmp/tar-done ] && [ \$i -lt 800 ]; do sleep 1; i=\$((i+1)); done; cat /tmp/tar-done /tmp/tar.log; rm -f /tmp/tar-done; sync; echo SYNCED" | tee -a /dev/stderr | grep -q SYNCED || die "copy"
 echo "== checking every file on the NAND"
 T=5 rescue "nc -l -p 5001 > /tmp/rootfs.sha256 &" || true
 sleep 1; nc -N "$USB_IP" 5001 < "$OUT/rootfs.sha256"

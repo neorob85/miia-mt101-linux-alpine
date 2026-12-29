@@ -16,15 +16,16 @@ save() { # name first-sector MiB
 	local f=$D/$1.img k
 	echo "  $1 ($3 MiB)"
 	for k in "$f" "$f.again"; do
-		sudo rkdeveloptool read "$2" $(($3 * 1048576)) "$k" >/dev/null || die "$1: cannot read it"
+		sudo rkdeveloptool read "$2" $(($3 * 1048576)) "$k" >"$D/log" 2>&1 || { tail -n3 "$D/log" >&2; die "$1: cannot read it"; }
 		sudo chown "$(id -u):$(id -g)" "$k"
 		[ "$(stat -c%s "$k")" = $(($3 * 1048576)) ] || die "$1: wrong size. Check the cable and try again"
 	done
 	cmp -s "$f" "$f.again" || die "$1: the two reads differ. Try again"
-	rm "$f.again"
+	rm "$f.again" "$D/log"
 }
 save parameter 0 4
-P=$(tr -d '\0\r' < "$D/parameter.img" | grep -a -o -m1 'mtdparts=rk29xxnand:[^ ]*' | head -n1) || P=
+# there are several copies. Awk reads to the end: with "head" or "grep -m1" the pipe breaks and pipefail reports an error
+P=$(tr -d '\0\r' < "$D/parameter.img" | grep -a -o 'mtdparts=rk29xxnand:[^ ]*' | awk 'NR == 1') || P=
 [ "${P#mtdparts=rk29xxnand:}" = "$MTDPARTS" ] || die "this tablet has other partitions: do not use these scripts on it.
 found:    ${P:-nothing}
 expected: mtdparts=rk29xxnand:$MTDPARTS"

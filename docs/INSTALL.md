@@ -9,10 +9,10 @@ You need:
 > ⚠️ **Read the whole page before you start.** Installing erases the internal storage of Android (photos,
 > downloads). Do not skip the backup: without it there is no way back to Android.
 
-> **Status.** The same kernel and Alpine run on a real tablet, installed with an earlier version of
-> `flash-boot.sh` and `install-alpine.sh`. The files were then translated and cleaned up. Downloading and building
-> were tested from a clean copy; in this form, `backup-nand.sh`, `flash-boot.sh` and `to-loader.sh` were only tested
-> on a PC with a simulated loader, and `install-alpine.sh` was not run again. Reports are welcome.
+> **Status.** The whole guide was followed on a real tablet from a fresh clone: build, backup, kernel, Alpine, Wi-Fi.
+> That tablet already ran Alpine: starting from Android was not tested with these scripts.
+> In that test the tablet stopped answering **once**, during a 300 MB write, and had to start again; no data was
+> lost apart from the file being written. The cause is not known. Seven more writes of the same size worked. Reports are welcome.
 
 | Step | Tablet |
 |---|---|

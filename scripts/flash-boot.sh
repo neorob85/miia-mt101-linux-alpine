@@ -21,7 +21,7 @@ esac
 mkdir -p "$WORK"; D=$(mktemp -d "$WORK/flash-XXXXXX"); trap 'rm -rf "$D"' EXIT
 cp "$F" "$D/img"; chmod 644 "$D/img"; truncate -s $BOOT_BYTES "$D/img"
 bash "$ROOT/scripts/to-loader.sh"
-sudo rkdeveloptool write "$S" "$D/img" >/dev/null
+sudo rkdeveloptool write "$S" "$D/img" >"$D/log" 2>&1 || { tail -n3 "$D/log" >&2; die "$N: write failed. The tablet is still in the loader, run this again"; }
 for k in 1 2; do
 	sudo rkdeveloptool read "$S" $BOOT_BYTES "$D/back" >/dev/null 2>&1; sudo chown "$(id -u)" "$D/back"
 	cmp "$D/img" "$D/back" || die "$N does not match: the tablet is still in the loader, run this again"
